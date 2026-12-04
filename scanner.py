@@ -234,9 +234,49 @@ def download_prices(symbols: list[str], progress=None) -> dict[str, pd.DataFrame
                     out[s] = d
             except Exception:  # noqa: BLE001
                 pass
+    if progress:
+        progress("补齐最近交易日", 0.66)
+    patch_recent_days(out, symbols)
     with open(PRICES_FILE, "wb") as f:
         pickle.dump({"ts": time.time(), "data": out}, f)
     return out
+
+
+def patch_recent_days(out: dict[str, pd.DataFrame], symbols: list[str]) -> None:
+    """Yahoo 日线偶尔缺最新一天 (行在但收盘是空的). 用 1 小时 K 线 (常规时段) 拼出日线补上."""
+    n_fixed = 0
+    for i in range(0, len(symbols), 200):
+        batch = symbols[i:i + 200]
+        try:
+            hb = yf.download(batch, period="5d", interval="1h", auto_adjust=True, prepost=False,
+                             group_by="ticker", threads=True, progress=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"[patch] batch {i}: {e}")
+            continue
+        for s in batch:
+            try:
+                h = hb[s] if isinstance(hb.columns, pd.MultiIndex) else hb
+                h = h.dropna(subset=["Close"])
+                if h.empty:
+                    continue
+                idx = h.index.tz_convert("America/New_York") if h.index.tz is not None else h.index
+                day = pd.DatetimeIndex(idx.date)
+                agg = h.groupby(day).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+                d = out.get(s)
+                if d is None:
+                    continue
+                last = d.index[-1].normalize().tz_localize(None) if d.index.tz is not None else d.index[-1].normalize()
+                new = agg[agg.index > last]
+                if new.empty:
+                    continue
+                if d.index.tz is not None:
+                    new.index = new.index.tz_localize(d.index.tz)
+                out[s] = pd.concat([d, new[d.columns]])
+                n_fixed += 1
+            except Exception:  # noqa: BLE001
+                pass
+    if n_fixed:
+        print(f"[patch] 用小时线补齐了 {n_fixed} 只股票的最新交易日")
 
 
 # ---------------------------------------------------------------- info (market cap / growth / earnings)
