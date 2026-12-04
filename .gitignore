@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+site/
+data/prices.pkl
+data/prices_6y.pkl
+data/latest_scan.json
+data/moomoo_sync.json

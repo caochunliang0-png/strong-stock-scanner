@@ -1,0 +1,57 @@
+name: scan
+
+on:
+  schedule:
+    # 周一到周五 22:30 UTC = 美东收盘后 (冬令时 17:30 / 夏令时 18:30), 墨尔本次日早上
+    - cron: "30 22 * * 1-5"
+  workflow_dispatch: {}   # 可以在 GitHub 网页 / App 里手动点 "Run workflow"
+  push:                   # 改了代码就重新生成一次 (机器人自己提交的名单记录不会触发)
+    branches: [main]
+    paths: ["*.py", "dashboard.html", "requirements.txt", ".github/workflows/*"]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: scan
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Scan + build static site
+        run: python build_static.py
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      - name: Save watchlist state (名单进出记录要跨天保留)
+        run: |
+          git config user.name "scanner-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/watchlist_state.json data/info_cache.json data/universe.json data/earnings_cache.json
+          if ! git diff --cached --quiet; then
+            git commit -m "scan $(date -u +%F)"
+            git push
+          fi
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
