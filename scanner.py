@@ -201,7 +201,7 @@ WIKI = [  # 名称, 网址, 少于这个数量就当作失败
     ("SP400", "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies", 380),
     ("SP600", "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies", 570),
 ]
-UNI_VERSION = 2
+UNI_VERSION = 3  # 改了股票池的构建方法就加 1, 强制重建
 _PREFERRED = re.compile(r"-(P[A-Z]?|WT[A-Z]?|UN?|R)$")  # 优先股 / 权证 / unit / 认购权
 
 
