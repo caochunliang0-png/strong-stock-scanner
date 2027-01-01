@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main   # 排队的任务要从最新的 main 开始, 否则会漏掉前一次存回的名单
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -43,7 +45,7 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "scan $(date -u +%F)"
             # 扫描期间如果有人推了代码, 先合并再推, 免得整次更新作废
-            for i in 1 2 3; do git pull --rebase origin main && git push && break; sleep 5; [ "$i" = 3 ] && exit 1; done
+            for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && break; sleep 5; [ "$i" = 3 ] && exit 1; done
           fi
       - uses: actions/upload-pages-artifact@v3
         with:
