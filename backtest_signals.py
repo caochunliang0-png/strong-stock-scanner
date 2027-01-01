@@ -1,11 +1,13 @@
 """
-趋势股买入信号 & 组合回测 (5 年, 2021/12 – 2026/09)
+趋势股买入信号 & 组合回测 (5 年)
 =================================================
 所有信号都要求当天满足完整趋势模板 6 条 + 流动性 + 高 RS (3M/6M 超额综合排名前 20%), 除非另注.
 
 两套评估:
   A. 前瞻超额 — 信号后 20/40/60 日收益 减 同期全股票池等权平均 (横截面去均值, 去掉大盘/大小盘风格影响)
-  B. 交易模拟 — 信号日收盘买入; 盘中跌 8% 止损; 收盘跌破 50 日线离场; 最长持有 60 日
+  B. 交易模拟 — 信号次日开盘买 (收盘后才看得到信号); 跌 8% 止损, 跳空低开就按开盘价成交;
+     收盘跌破 50 日线则次日开盘卖; 最长持有 60 日; 买卖各扣 0.1% 成本
+     (旧版假设信号日收盘就买到、止损必定成交在 -8%, 结果偏乐观; 留作对照列)
 另外:
   - t40 按日期聚类 (同一天很多股票同时出信号, 不能当独立样本)
   - 分年份看稳定性
@@ -29,7 +31,9 @@ OUT = ROOT / "data" / "backtest_signals.json"
 H = [20, 40, 60]
 ETFS = {"SPY", "XLK", "XLC", "XLY", "XLP", "XLE", "XLF", "XLV", "XLI", "XLB", "XLRE", "XLU",
         "SMH", "IGV", "XBI", "KRE", "ITA", "XHB", "GDX", "XOP", "XRT"}
-STOP, MAXHOLD = 0.08, 60
+STOP, MAXHOLD, COST = 0.08, 60, 0.001
+SP1500 = {s for s, v in json.loads(max((ROOT / "data" / "local" / "universe.json", ROOT / "data" / "universe.json"),
+          key=lambda f: f.stat().st_mtime if f.exists() else 0).read_text())["symbols"].items() if v["index"].startswith("SP")}
 
 spy = P["SPY"]["Close"].astype(float)
 syms = [s for s in P if s not in ETFS]
@@ -54,7 +58,7 @@ def first(mask: pd.Series, n: int = 5) -> pd.Series:
 
 for s in syms:
     d = P[s].reindex(idx)
-    c, h, l, v = (d[k].astype(float) for k in ("Close", "High", "Low", "Volume"))
+    o, c, h, l, v = (d[k].astype(float) for k in ("Open", "Close", "High", "Low", "Volume"))
     if c.notna().sum() < 320:
         continue
     m10, m20, m50, m200 = (c.rolling(n).mean() for n in (10, 20, 50, 200))
@@ -114,11 +118,25 @@ for s in syms:
         "VCP突破 + RS线新高": base & first(vcp) & rsl_nh,
     }
     valid = np.zeros(len(c), bool)
-    valid[260:len(c) - max(H)] = True
-    ca, la, m50a = c.values, l.values, m50.values
+    valid[260:len(c) - MAXHOLD - 2] = True
+    oa, ca, la, m50a = o.values, c.values, l.values, m50.values
     fw = {hh: (c.shift(-hh) / c - 1 - EW[hh]).values for hh in H}
 
     def trade(i):
+        e = oa[i + 1]
+        for k in range(i + 1, i + 1 + MAXHOLD):
+            px = None
+            if k > i + 1 and oa[k] <= e * (1 - STOP):
+                px = oa[k]  # 跳空跌破止损: 只能按开盘价出
+            elif la[k] <= e * (1 - STOP):
+                px = e * (1 - STOP)
+            elif ca[k] < m50a[k]:
+                px = oa[k + 1]
+            if px is not None:
+                return px * (1 - COST) / (e * (1 + COST)) - 1, k - i
+        return ca[i + MAXHOLD] * (1 - COST) / (e * (1 + COST)) - 1, MAXHOLD
+
+    def trade_old(i):
         e = ca[i]
         for j in range(1, MAXHOLD + 1):
             k = i + j
@@ -134,7 +152,7 @@ for s in syms:
             ii = ii[rng.random(len(ii)) < 0.1]
         for i in ii:
             tr, hold = trade(i)
-            events.append((name, idx[i], *[fw[hh][i] for hh in H], tr, hold, rsp.iloc[i]))
+            events.append((name, idx[i], *[fw[hh][i] for hh in H], tr, hold, rsp.iloc[i], trade_old(i)[0], s in SP1500))
     # RS 分档 (只要在趋势模板里, 按 RS 选, 不择时; 抽样 10%)
     ii = np.where(trend.fillna(False).values & valid & (rng.random(len(c)) < 0.1))[0]
     for i in ii:
@@ -142,9 +160,9 @@ for s in syms:
         r = rsp.iloc[i]
         b = ("RS <50%" if r < 0.5 else "RS 50-70%" if r < 0.7 else "RS 70-80%" if r < 0.8
              else "RS 80-90%" if r < 0.9 else "RS 90-95%" if r < 0.95 else "RS 95%+")
-        events.append(("分档|" + b, idx[i], *[fw[hh][i] for hh in H], tr, hold, r))
+        events.append(("分档|" + b, idx[i], *[fw[hh][i] for hh in H], tr, hold, r, trade_old(i)[0], s in SP1500))
 
-cols = ["sig", "date"] + [f"f{h}" for h in H] + ["trade", "hold", "rs"]
+cols = ["sig", "date"] + [f"f{h}" for h in H] + ["trade", "hold", "rs", "old", "sp"]
 E = pd.DataFrame(events, columns=cols).dropna(subset=["f60", "trade"])
 E["year"] = E["date"].dt.year
 
@@ -183,7 +201,7 @@ def show(names, title):
 
 
 sig_names = [n for n in dict.fromkeys(E.sig) if not n.startswith("分档|")]
-res = show(sig_names, "A. 前瞻超额 (vs 全股票池等权)  |  B. 交易模拟 (收盘买, -8% 止损, 破 50MA 走, 最长 60 日)")
+res = show(sig_names, "A. 前瞻超额 (vs 全股票池等权)  |  B. 交易模拟 (次日开盘买, -8% 止损含跳空, 破 50MA 次日走, 最长 60 日, 含成本)")
 bands = ["分档|RS <50%", "分档|RS 50-70%", "分档|RS 70-80%", "分档|RS 80-90%", "分档|RS 90-95%", "分档|RS 95%+"]
 res_b = show(bands, "RS 分档 (趋势模板内, 不择时)")
 
@@ -232,3 +250,24 @@ for n in sig_names + bands:
     print(f"{n:<30}{cells[0]} |{cells[1]}")
 print(f"\n顺风天数占比: {regime.loc[E.date.min():E.date.max()].mean()*100:.0f}%")
 OUT.write_text(json.dumps({"signals": res, "rs_bands": res_b, "by_year": by_year, "regime": reg_out}, ensure_ascii=False, indent=1, default=float))
+
+# ---- 稳健性: 旧假设 vs 新假设; 只看标普 1500 (幸存者偏差较小); 去掉最好的一年
+print("\n稳健性 (每笔期望 %, 盈亏比)")
+pf = lambda t: t[t > 0].sum() / -t[t <= 0].sum() if (t <= 0).any() else float("nan")  # noqa: E731
+rob = {}
+print(f"{'信号':<30}{'环境':>4}{'次数':>6}{'旧假设':>9}{'新假设':>9}{'盈亏比':>7}{'中位':>7} |{'仅标普1500':>10}{'次数':>6} |{'去掉最好一年':>10}")
+for n in sig_names:
+    for flag, lab in ((True, "顺"), (False, "逆")):
+        g = E[(E.sig == n) & (E.bull == flag)]
+        if len(g) < 30:
+            continue
+        sp = g[g.sp]
+        ym = g.groupby("year")["trade"].sum()
+        ex = g[g.year != ym.idxmax()]
+        r = {"n": len(g), "old": g.old.mean(), "new": g.trade.mean(), "pf": pf(g.trade), "median": g.trade.median(),
+             "sp1500": sp.trade.mean(), "sp_n": len(sp), "ex_best": ex.trade.mean(), "best_year": int(ym.idxmax())}
+        rob[f"{n}|{'bull' if flag else 'bear'}"] = r
+        print(f"{n:<30}{lab:>4}{r['n']:>6}{r['old']*100:+9.2f}{r['new']*100:+9.2f}{r['pf']:7.2f}{r['median']*100:+7.1f} |"
+              f"{r['sp1500']*100:+10.2f}{r['sp_n']:>6} |{r['ex_best']*100:+10.2f} (去 {r['best_year']})")
+OUT.write_text(json.dumps({"signals": res, "rs_bands": res_b, "by_year": by_year, "regime": reg_out, "robust": rob},
+                          ensure_ascii=False, indent=1, default=float))

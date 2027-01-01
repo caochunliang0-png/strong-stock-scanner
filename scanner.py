@@ -20,20 +20,26 @@
   - 每次扫描取综合 RS 前 20 (优先板块龙头 / 新兴成长)
   - 旧成员: 排名掉出前 20 且 收盘 < 50 日线 -> 移出; 只满足其一则保留观察
   - 大盘回调结束后重新扫描, 回调窗口会自动更新为最新一次, 排名随之重排
+  - 只用已收盘的日线 (盘中运行时丢掉当天没走完的那根), 因为"跌破 50 日线"看的是收盘
 
-数据源: Yahoo Finance (yfinance) + Wikipedia S&P 500/400/600 成分股 (GICS 板块/细分行业)
+数据源: Yahoo Finance (行情 / 筛选器 / 基本面) + Wikipedia S&P 500/400/600 成分股 (GICS 板块/细分行业)
+任何一个源失败: 沿用上次的数据 + 在页面上显示警告, 绝不把残缺数据当成正常结果存下来
 """
 from __future__ import annotations
 
 import io
 import json
 import math
+import os
 import pickle
+import re
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -43,11 +49,15 @@ import yfinance as yf
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 DATA.mkdir(exist_ok=True)
-UNIVERSE_FILE = DATA / "universe.json"
+# data/ 里进 git 的 4 个文件归云端写; 本机运行写到 data/local/ (不进 git), 这样 git pull 永远不冲突.
+IN_CI = os.environ.get("GITHUB_ACTIONS") == "true"
+OUT = DATA if IN_CI else DATA / "local"
+OUT.mkdir(exist_ok=True)
 PRICES_FILE = DATA / "prices.pkl"
-INFO_FILE = DATA / "info_cache.json"
 SCAN_FILE = DATA / "latest_scan.json"
-STATE_FILE = DATA / "watchlist_state.json"
+NY = ZoneInfo("America/New_York")
+_io_lock = threading.RLock()
+YF_LOCK = threading.Lock()  # yf.download 内部用全局变量存结果, 两个线程同时调用会互相清空数据 — 必须排队
 
 UA = {"User-Agent": "Mozilla/5.0 (stock-scanner research script)"}
 BENCH = "SPY"
@@ -106,6 +116,7 @@ INDUSTRY_ETF = {
     "Oil & Gas E&P": "XOP",
     "Broadline Retail": "XRT",
     "Internet & Direct Marketing Retail": "XRT",
+    "Internet Retail": "XRT",
 }
 EXTRA_ETFS = sorted(set(INDUSTRY_ETF.values()))
 ETF_NAME = {
@@ -140,6 +151,41 @@ CRCL FIGR KLAR BLSH CHYM ETOR MNTN SAIL NUVL MRNA BNTX ARGX INSM VKTX SRPT ALNY 
 """.split()
 
 
+# ---------------------------------------------------------------- 读写缓存
+def write_json(path: Path, obj, **kw) -> None:
+    """先写临时文件再替换, 中途断掉也不会留下半个文件."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, **kw))
+    os.replace(tmp, path)
+
+
+def _read(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load_symbol_cache(name: str) -> dict:
+    """{sym: {_ts, ...}} 类缓存: 云端和本机两份里, 每只股票取较新的."""
+    out = _read(DATA / name) or {}
+    if OUT != DATA:
+        for s, v in (_read(OUT / name) or {}).items():
+            if v.get("_ts", 0) >= out.get(s, {}).get("_ts", 0):
+                out[s] = v
+    return out
+
+
+def _state_ts(st: dict) -> float:
+    return st.get("updated") or pd.Timestamp(st.get("last_scan") or "2000-01-01").timestamp()
+
+
+def load_state() -> dict:
+    """名单状态: 云端和本机两份里取较新的."""
+    cand = [x for x in (_read(DATA / "watchlist_state.json"), _read(OUT / "watchlist_state.json")) if x]
+    return max(cand, key=_state_ts) if cand else {"members": {}, "removed": []}
+
+
 # ---------------------------------------------------------------- universe
 def _wiki_table(url: str) -> pd.DataFrame:
     html = requests.get(url, headers=UA, timeout=30).text
@@ -150,156 +196,271 @@ def _wiki_table(url: str) -> pd.DataFrame:
     raise RuntimeError(f"no constituents table at {url}")
 
 
-def build_universe(force: bool = False) -> dict:
-    """{symbol: {name, sector, sub, index}} — 一周刷新一次."""
-    if UNIVERSE_FILE.exists() and not force:
-        u = json.loads(UNIVERSE_FILE.read_text())
-        if time.time() - u.get("_ts", 0) < 7 * 86400:
-            return u["symbols"]
+WIKI = [  # 名称, 网址, 少于这个数量就当作失败
+    ("SP500", "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", 480),
+    ("SP400", "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies", 380),
+    ("SP600", "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies", 570),
+]
+UNI_VERSION = 2
+_PREFERRED = re.compile(r"-(P[A-Z]?|WT[A-Z]?|UN?|R)$")  # 优先股 / 权证 / unit / 认购权
+
+
+def _screen(query) -> list[dict]:
+    """Yahoo 筛选器, 翻页取全部; 每页失败重试 3 次."""
+    out, off = [], 0
+    while True:
+        for attempt in range(3):
+            try:
+                r = yf.screen(query, size=250, offset=off, sortField="intradaymarketcap", sortAsc=False)
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                time.sleep(3 * (attempt + 1))
+        out += r["quotes"]
+        off += 250
+        if off >= (r.get("total") or 0) or not r["quotes"]:
+            return out
+
+
+def _yahoo_universe() -> tuple[list[dict], dict[str, tuple[str, str]], int]:
+    """(市值 >= $20 亿的美股, {sym: (Yahoo 板块, Yahoo 行业)}, 失败的行业数)."""
+    from yfinance import EquityQuery as Q
+    us = [Q("eq", ["region", "us"]), Q("is-in", ["exchange", "NMS", "NYQ", "NGM", "NCM", "ASE", "BTS"])]
+    big = _screen(Q("and", us + [Q("gte", ["intradaymarketcap", MIN_MCAP])]))
+    cls, bad = {}, 0
+    for sec, inds in us[0].valid_values["industry"].items():
+        for ind in inds:
+            try:
+                for x in _screen(Q("and", us + [Q("gte", ["intradaymarketcap", 3e8]), Q("eq", ["industry", ind])])):
+                    cls[x["symbol"]] = (sec, ind.replace("—", " - "))  # 和 .info / INDUSTRY_ETF 的写法统一
+            except Exception:  # noqa: BLE001
+                bad += 1
+    return big, cls, bad
+
+
+def build_universe(force: bool = False, warnings: list | None = None) -> dict:
+    """{symbol: {name, co, sector, sub, yind, index}} — 一周刷新一次.
+
+    某个源失败时沿用上次那部分, 记进 stale, 下次运行会再试 (而不是把残缺的池子存 7 天).
+    """
+    warnings = warnings if warnings is not None else []
+    old = max((x for x in (_read(DATA / "universe.json"), _read(OUT / "universe.json")) if x),
+              key=lambda x: (x.get("_v", 1), x.get("_ts", 0)), default={})
+    fresh = old.get("_v") == UNI_VERSION and not old.get("stale") and time.time() - old.get("_ts", 0) < 7 * 86400
+    if fresh and not force:
+        return old["symbols"]
+    prev = old.get("symbols", {})
     syms: dict[str, dict] = {}
-    for idx, url in [
-        ("SP500", "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"),
-        ("SP400", "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"),
-        ("SP600", "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies"),
-    ]:
+    stale = []
+    for idx, url, least in WIKI:
+        part = {}
         try:
             t = _wiki_table(url)
+            name_col = "Security" if "Security" in t.columns else t.columns[1]
+            for _, r in t.iterrows():
+                s = str(r["Symbol"]).strip().replace(".", "-")
+                part[s] = {"name": str(r[name_col]), "sector": str(r["GICS Sector"]), "sub": str(r["GICS Sub-Industry"]), "index": idx}
+            if len(part) < least:
+                raise RuntimeError(f"只有 {len(part)} 只")
         except Exception as e:  # noqa: BLE001
             print(f"[universe] {idx} failed: {e}")
-            continue
-        name_col = "Security" if "Security" in t.columns else t.columns[1]
-        for _, r in t.iterrows():
-            s = str(r["Symbol"]).strip().replace(".", "-")
-            if s in syms:
-                continue
-            syms[s] = {
-                "name": str(r[name_col]),
-                "sector": str(r["GICS Sector"]),
-                "sub": str(r["GICS Sub-Industry"]),
-                "index": idx,
-            }
-    # 全美上市股票里市值 >= $20 亿的 (覆盖次新股 / 不在标普里的成长股, 比如 NTSK)
+            stale.append(idx)
+            part = {s: v for s, v in prev.items() if v.get("index") == idx}
+        for s, v in part.items():
+            syms.setdefault(s, v)
+    # 全美上市、市值 >= $20 亿的 (覆盖次新股 / 不在标普里的成长股, 比如 NTSK)
+    cls = {}
     try:
-        r = requests.get("https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true",
-                         headers={**UA, "Accept": "application/json"}, timeout=40)
-        for x in r.json()["data"]["rows"]:
-            s = str(x.get("symbol", "")).strip().replace("/", "-")
-            try:
-                mc = float(x.get("marketCap") or 0)
-            except ValueError:
-                mc = 0
-            if not s or "^" in s or mc < MIN_MCAP or s in syms:
+        big, cls, bad = _yahoo_universe()
+        if len(big) < 1500 or bad > 15:
+            raise RuntimeError(f"只有 {len(big)} 只, {bad} 个行业失败")
+        for x in big:
+            s = x["symbol"]
+            sec, ind = cls.get(s, (None, None))
+            if _PREFERRED.search(s) or ind in (None, "Shell Companies"):
                 continue
-            nm = str(x.get("name", s))
-            if any(k in nm for k in ("Warrant", "Preferred", "Depositary Shares Each", " Units", " Notes", " Rights")):
-                continue
-            syms[s] = {"name": nm.replace(" Common Stock", "").replace(" Class A", ""), "sector": None, "sub": None,
-                       "index": f"IPO{x['ipoyear']}" if str(x.get("ipoyear", "")) >= "2020" else "ALLUS"}
+            nm = x.get("longName") or x.get("shortName") or s
+            syms.setdefault(s, {"name": nm, "sector": YAHOO_SECTOR_MAP.get(sec), "sub": ind, "index": "ALLUS"})
+            syms[s]["co"] = nm
     except Exception as e:  # noqa: BLE001
-        print(f"[universe] nasdaq screener failed: {e}")
+        print(f"[universe] yahoo screener failed: {e!r}")
+        stale.append("全美 ≥$20 亿")
+        for s, v in prev.items():
+            if not str(v.get("index", "")).startswith("SP"):
+                syms.setdefault(s, v)
     for s in EXTRA_GROWTH:
-        if s not in syms:
-            syms[s] = {"name": s, "sector": None, "sub": None, "index": "GROWTH"}
-    if syms:
-        UNIVERSE_FILE.write_text(json.dumps({"_ts": time.time(), "symbols": syms}, ensure_ascii=False))
-    elif UNIVERSE_FILE.exists():
-        return json.loads(UNIVERSE_FILE.read_text())["symbols"]
+        sec, ind = cls.get(s, (None, None))
+        syms.setdefault(s, {"name": s, "sector": YAHOO_SECTOR_MAP.get(sec), "sub": ind, "index": "GROWTH"})
+    for s, v in syms.items():  # 统一的行业分类 (Yahoo), 龙头 / 行业第一都按它分组
+        v["yind"] = cls[s][1] if s in cls else prev.get(s, {}).get("yind")
+    if stale:
+        warnings.append(f"股票池来源失败: {', '.join(stale)} — 已沿用上次名单, 下次扫描会重试")
+    if len(syms) < 1500:
+        raise RuntimeError(f"股票池只有 {len(syms)} 只, 放弃本次扫描")
+    write_json(OUT / "universe.json", {"_v": UNI_VERSION, "_ts": time.time(), "stale": stale, "symbols": syms})
     return syms
 
 
 # ---------------------------------------------------------------- prices
-def download_prices(symbols: list[str], progress=None) -> dict[str, pd.DataFrame]:
-    """两年日线 OHLCV (前复权). 分批下载, 返回 {sym: df}."""
-    out: dict[str, pd.DataFrame] = {}
-    chunk = 150
-    batches = [symbols[i:i + chunk] for i in range(0, len(symbols), chunk)]
-    for bi, batch in enumerate(batches):
-        if progress:
-            progress(f"下载行情 {bi + 1}/{len(batches)}", 0.05 + 0.6 * bi / len(batches))
-        for attempt in range(2):
-            try:
-                df = yf.download(batch, period="2y", interval="1d", auto_adjust=True,
-                                 group_by="ticker", threads=True, progress=False)
-                break
-            except Exception as e:  # noqa: BLE001
-                print(f"[prices] batch {bi} attempt {attempt}: {e}")
-                time.sleep(2)
-        else:
-            continue
-        for s in batch:
-            try:
-                d = df[s] if isinstance(df.columns, pd.MultiIndex) else df
-                d = d[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
-                if len(d) > 60:
-                    out[s] = d
-            except Exception:  # noqa: BLE001
-                pass
-    if progress:
-        progress("补齐最近交易日", 0.66)
-    patch_recent_days(out, symbols)
-    with open(PRICES_FILE, "wb") as f:
-        pickle.dump({"ts": time.time(), "data": out}, f)
+def _split(df, batch: list[str], cols=("Open", "High", "Low", "Close", "Volume")) -> dict[str, pd.DataFrame]:
+    out = {}
+    for s in batch:
+        try:
+            d = df[s] if isinstance(df.columns, pd.MultiIndex) else df
+            d = d[list(cols)].dropna(subset=["Close"])
+            if len(d):
+                out[s] = d
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
-def patch_recent_days(out: dict[str, pd.DataFrame], symbols: list[str]) -> None:
-    """Yahoo 日线偶尔缺最新一天 (行在但收盘是空的). 用 1 小时 K 线 (常规时段) 拼出日线补上."""
-    n_fixed = 0
-    for i in range(0, len(symbols), 200):
-        batch = symbols[i:i + 200]
+def _dl(batch: list[str], **kw) -> dict[str, pd.DataFrame]:
+    for attempt in range(3):
         try:
-            hb = yf.download(batch, period="5d", interval="1h", auto_adjust=True, prepost=False,
-                             group_by="ticker", threads=True, progress=False)
+            with YF_LOCK:
+                df = yf.download(batch, group_by="ticker", threads=True, progress=False, auto_adjust=True, **kw)
+            return _split(df, batch)
         except Exception as e:  # noqa: BLE001
-            print(f"[patch] batch {i}: {e}")
-            continue
-        for s in batch:
-            try:
-                h = hb[s] if isinstance(hb.columns, pd.MultiIndex) else hb
-                h = h.dropna(subset=["Close"])
-                if h.empty:
-                    continue
-                idx = h.index.tz_convert("America/New_York") if h.index.tz is not None else h.index
-                day = pd.DatetimeIndex(idx.date)
-                agg = h.groupby(day).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
-                d = out.get(s)
-                if d is None:
-                    continue
-                last = d.index[-1].normalize().tz_localize(None) if d.index.tz is not None else d.index[-1].normalize()
-                new = agg[agg.index > last]
-                if new.empty:
-                    continue
-                if d.index.tz is not None:
-                    new.index = new.index.tz_localize(d.index.tz)
-                out[s] = pd.concat([d, new[d.columns]])
-                n_fixed += 1
-            except Exception:  # noqa: BLE001
-                pass
-    if n_fixed:
-        print(f"[patch] 用小时线补齐了 {n_fixed} 只股票的最新交易日")
-
-
-# ---------------------------------------------------------------- info (market cap / growth / earnings)
-def _load_info_cache() -> dict:
-    if INFO_FILE.exists():
-        try:
-            return json.loads(INFO_FILE.read_text())
-        except Exception:  # noqa: BLE001
-            return {}
+            print(f"[prices] attempt {attempt}: {e}")
+            time.sleep(3 * (attempt + 1))
     return {}
 
 
-def fetch_info(symbols: list[str], max_age_h: float = 20) -> dict:
-    cache = _load_info_cache()
+def _naive_day(ts) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    return (ts.tz_localize(None) if ts.tzinfo is not None else ts).normalize()
+
+
+def session_closed(day, now: datetime | None = None) -> bool:
+    """这个交易日收盘了没有 (纽约 16:15 之后才算, 留出收盘价确认时间)."""
+    now = now or datetime.now(NY)
+    day = pd.Timestamp(day).date()
+    return day < now.date() or (day == now.date() and (now.hour, now.minute) >= (16, 15))
+
+
+def hourly_days(h: pd.DataFrame) -> pd.DataFrame:
+    """1 小时 K 线 (常规时段) 合成日线."""
+    idx = h.index.tz_convert(NY) if h.index.tz is not None else h.index
+    return h.groupby(pd.DatetimeIndex(idx.date)).agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+
+
+def last_session(daily_spy: pd.DataFrame | None = None) -> pd.Timestamp:
+    """最近一个已收盘的交易日. 用 SPY 小时线判断, 因为日线最新一天偶尔是空的."""
+    days = []
+    h = _dl([BENCH], period="5d", interval="1h", prepost=False).get(BENCH)
+    if h is not None:
+        days += list(hourly_days(h).index)
+    if daily_spy is not None:
+        days += [_naive_day(x) for x in daily_spy.index[-5:]]
+    days = [d for d in days if session_closed(d)]
+    if not days:
+        raise RuntimeError("无法确定最近交易日 (SPY 数据下载失败)")
+    return max(days)
+
+
+def finalize_days(out: dict[str, pd.DataFrame], session: pd.Timestamp) -> int:
+    """丢掉没收盘的当天 K 线; 日线缺最新一天的, 用小时线拼出来补上. 返回补了几只."""
+    for s in list(out):
+        d = out[s]
+        n_drop = sum(_naive_day(x) > session for x in d.index[-5:])
+        if n_drop:
+            out[s] = d.iloc[:-n_drop]
+    lag = [s for s, d in out.items() if len(d) and _naive_day(d.index[-1]) < session]
+    n_fixed = 0
+    for i in range(0, len(lag), 200):
+        for s, h in _dl(lag[i:i + 200], period="5d", interval="1h", prepost=False).items():
+            d, agg = out[s], hourly_days(h)
+            last = _naive_day(d.index[-1])
+            new = agg[(agg.index > last) & (agg.index <= session)].copy()
+            if new.empty:
+                continue
+            # 小时线不含集合竞价, 成交量偏低: 用前几天 日线量/小时线量 的比例还原
+            daily_v = pd.Series(d["Volume"].values[-8:], index=[_naive_day(x) for x in d.index[-8:]])
+            ratio = (daily_v / agg["Volume"].replace(0, np.nan)).dropna()
+            if len(ratio):
+                new["Volume"] = new["Volume"] * float(np.clip(ratio.median(), 1, 3))
+            if d.index.tz is not None:
+                new.index = new.index.tz_localize(d.index.tz)
+            out[s] = pd.concat([d, new[d.columns]])
+            n_fixed += 1
+    if n_fixed:
+        print(f"[patch] 用小时线补齐了 {n_fixed} 只股票的最新交易日")
+    return n_fixed
+
+
+def sync_week(w: pd.DataFrame | None, d: pd.DataFrame | None) -> pd.DataFrame | None:
+    """用日线重算周 K 最后两周: Yahoo 周线常缺最新一天, 或把本周拆成两根."""
+    if d is None or len(d) < 15:
+        return w
+    day = pd.DatetimeIndex([_naive_day(x) for x in d.index])
+    mon = day - pd.to_timedelta(day.weekday, unit="D")
+    wk = d.groupby(mon).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    if w is None or w.empty:
+        return wk
+    wk = wk.iloc[-2:]
+    w = w[list(wk.columns)].copy()
+    w.index = pd.DatetimeIndex([_naive_day(x) for x in w.index])
+    return pd.concat([w[w.index < wk.index[0]], wk])
+
+
+def download_prices(symbols: list[str], progress=None, warnings: list | None = None) -> tuple[dict[str, pd.DataFrame], pd.Timestamp]:
+    """两年日线 OHLCV (前复权), 只含已收盘的交易日. 覆盖率太低就报错, 不用残缺数据更新名单."""
+    warnings = warnings if warnings is not None else []
+    out: dict[str, pd.DataFrame] = {}
+    batches = [symbols[i:i + 150] for i in range(0, len(symbols), 150)]
+    for bi, batch in enumerate(batches):
+        if progress:
+            progress(f"下载行情 {bi + 1}/{len(batches)}", 0.05 + 0.55 * bi / len(batches))
+        out.update(_dl(batch, period="2y", interval="1d"))
+    missing = [s for s in symbols if s not in out]
+    if missing:  # 限流时会漏一批, 再试一次
+        if progress:
+            progress(f"重试 {len(missing)} 只漏下的", 0.62)
+        for i in range(0, len(missing), 100):
+            out.update(_dl(missing[i:i + 100], period="2y", interval="1d"))
+    cover = len(out) / max(1, len(symbols))
+    print(f"[prices] {len(out)}/{len(symbols)} ({cover:.0%}), 没有数据: {[s for s in symbols if s not in out][:30]}")
+    if cover < 0.85 or BENCH not in out:
+        raise RuntimeError(f"行情只下载到 {len(out)}/{len(symbols)} 只, 放弃本次扫描 (名单不变)")
+    if cover < 0.95:
+        warnings.append(f"行情缺 {len(symbols) - len(out)} 只 ({1 - cover:.0%}), 排名可能不完整")
+    if progress:
+        progress("核对最近交易日", 0.66)
+    session = last_session(out[BENCH])
+    finalize_days(out, session)
+    if _naive_day(out[BENCH].index[-1]) != session:
+        raise RuntimeError(f"SPY 缺 {session:%Y-%m-%d} 的数据, 放弃本次扫描")
+    late = sum(_naive_day(d.index[-1]) < session for d in out.values())
+    if late > 0.05 * len(out):
+        warnings.append(f"{late} 只股票缺最新交易日 {session:%m-%d} 的数据")
+    with open(PRICES_FILE, "wb") as f:
+        pickle.dump({"ts": time.time(), "session": session, "data": out}, f)
+    return out, session
+
+
+# ---------------------------------------------------------------- info (market cap / growth / earnings)
+def _info_due(c: dict, now: float) -> bool:
+    """财报临近 (21 天内) 或刚过的每天更新, 其余 3 天一次 — 请求少了就不容易被限流."""
+    et = c.get("earn_ts")
+    soon = et is None or et - now < 21 * 86400
+    return now - c.get("_ts", 0) > (20 if soon else 72) * 3600
+
+
+def fetch_info(symbols: list[str], warnings: list | None = None) -> dict:
+    cache = load_symbol_cache("info_cache.json")
     now = time.time()
-    todo = [s for s in symbols if now - cache.get(s, {}).get("_ts", 0) > max_age_h * 3600]
+    todo = [s for s in symbols if _info_due(cache.get(s, {}), now)]
 
     def one(s):
         try:
             inf = yf.Ticker(s).info or {}
         except Exception:  # noqa: BLE001
             inf = {}
-        ed = inf.get("earningsTimestampStart") or inf.get("earningsTimestamp")
+        if not (inf.get("marketCap") or inf.get("sector")):  # 被限流时返回空壳
+            return s, None
         return s, {
             "_ts": now,
             "name": inf.get("shortName") or inf.get("longName"),
@@ -308,16 +469,29 @@ def fetch_info(symbols: list[str], max_age_h: float = 20) -> dict:
             "eps_g": inf.get("earningsGrowth"),
             "ysector": inf.get("sector"),
             "yindustry": inf.get("industry"),
-            "earn_ts": ed,
+            "earn_ts": inf.get("earningsTimestampStart") or inf.get("earningsTimestamp"),
             "earn_est": inf.get("isEarningsDateEstimate"),
             "first_trade_ms": inf.get("firstTradeDateMilliseconds"),
         }
 
-    if todo:
-        with ThreadPoolExecutor(12) as ex:
-            for s, d in ex.map(one, todo):
-                cache[s] = d
-        INFO_FILE.write_text(json.dumps(cache, ensure_ascii=False))
+    got = {}
+    for workers, wait in ((8, 0), (3, 15)):  # 第二轮: 慢一点重试失败的
+        left = [s for s in todo if s not in got]
+        if not left:
+            break
+        time.sleep(wait)
+        with ThreadPoolExecutor(workers) as ex:
+            got.update({s: d for s, d in ex.map(one, left) if d})
+    if got:
+        with _io_lock:  # 重新读一遍再合并, 避免覆盖别的线程刚写的
+            cache = load_symbol_cache("info_cache.json")
+            cache.update(got)
+            write_json(OUT / "info_cache.json", cache)
+    # 失败的保留旧数据 (不更新时间戳, 下次继续试); 从没拿到过的才算缺
+    blank = [s for s in symbols if not (cache.get(s, {}).get("mcap") or cache.get(s, {}).get("ysector"))]
+    print(f"[info] 需更新 {len(todo)}, 成功 {len(got)}, 完全没有基本面 {len(blank)}: {blank[:10]}")
+    if len(blank) > max(5, 0.05 * len(symbols)) and warnings is not None:
+        warnings.append(f"{len(blank)} 只股票拿不到市值/增速 (Yahoo 限流), 龙头/成长标签可能不全")
     return {s: cache.get(s, {}) for s in symbols}
 
 
@@ -404,10 +578,12 @@ def _d(ts):
 
 
 # ---------------------------------------------------------------- buy signals
-# 依据 backtest_signals.py 的 5 年回测 (2021/12–2026/09):
-#   顺风 (SPY 在 50MA 和 200MA 上方): 20/50 金叉 + 放量突破 最好 (期望 +3.9%/笔, 盈亏比 1.85)
-#   逆风: 突破类期望 ≈ 0 或为负; 回踩均线 / 强势跳空 仍为正
-#   10/20 金叉、pocket pivot 6 年 0 个正收益年份 → 不用
+# 依据 backtest_signals.py 的 5 年回测 (2022–2026; 次日开盘买, 止损含跳空, 含成本):
+#   顺风 (SPY 在 50MA 和 200MA 上方): 20/50 金叉 + 放量突破 最好 (期望 +3.75%/笔, 获利因子 1.77, 340 次)
+#   逆风: 突破类期望 +0.3% ~ -1.0%; 首次回踩 50 日线 +5.8% (只有 62 次);
+#         回踩 20 日线 +0.65%、强势跳空 +0.6% — 很薄, 去掉最好的一年就转负
+#   10/20 金叉、pocket pivot: 40 日超额 5 个年份全为负 → 不用
+# 改了信号定义或重跑回测, dashboard.html 里的 BT 数字要一起改
 SIGNAL_DEFS = [
     # key, 名称, 回看天数
     ("combo", "20/50金叉+放量突破", 5),
@@ -423,30 +599,49 @@ BEAR_HOT = {"pb20", "pb50", "gap"}
 BREAKOUTS = {"combo", "nh", "brk"}
 
 
-def detect_signals(d: pd.DataFrame) -> list[dict]:
+def _first(m: pd.Series, n: int = 5) -> pd.Series:
+    """前 n 天没出现过才算 (和回测一致: 同一段行情只算第一次)."""
+    m = m.fillna(False).astype(bool)
+    return m & ~m.shift(1, fill_value=False).rolling(n, min_periods=1).max().astype(bool)
+
+
+def trend_mask(d: pd.DataFrame, spy: pd.Series) -> pd.Series:
+    """逐日: 当天是否满足全部 6 条趋势条件 + 流动性 (和回测一致)."""
+    c, h, l, v = d["Close"], d["High"], d["Low"], d["Volume"]
+    m50, m200 = c.rolling(50).mean(), c.rolling(200).mean()
+    hi, lo = h.rolling(252, min_periods=200).max(), l.rolling(252, min_periods=200).min()
+    return ((c > m50) & (m50 > m200) & (m200 > m200.shift(21)) & (c >= 1.3 * lo) & (c >= 0.75 * hi)
+            & (c / c.shift(126) > spy / spy.shift(126)) & (c >= MIN_PRICE) & ((c * v).rolling(50).mean() >= MIN_DOLLAR_VOL))
+
+
+def detect_signals(d: pd.DataFrame, spy: pd.Series) -> list[dict]:
+    """近几天出现的信号. trend = 信号当天是否满足趋势模板 (回测只统计了满足的)."""
     c, h, l, v = d["Close"], d["High"], d["Low"], d["Volume"]
     m20, m50 = c.rolling(20).mean(), c.rolling(50).mean()
     vol50 = v.rolling(50).mean().shift(1)
     up = c > c.shift(1)
     x2050 = (m20 > m50) & (m20.shift(1) <= m50.shift(1))
     x2050_10 = x2050.rolling(10, min_periods=1).max().fillna(0).astype(bool)
-    brk = (c > h.shift(1).rolling(20).max()) & (v > 1.5 * vol50)
+    brk = _first((c > h.shift(1).rolling(20).max()) & (v > 1.5 * vol50))
     p52 = h.shift(1).rolling(252, min_periods=200).max()
     masks = {
         "combo": x2050_10 & brk,
         "gap": (l > h.shift(1)) & (c / c.shift(1) - 1 >= 0.04) & (v > 2 * vol50),
-        "pb50": (l <= m50 * 1.01) & (c > m50) & up & ((l.shift(1).rolling(10).min() / m50.shift(1)) > 1.02),
-        "pb20": ((h.rolling(10).max().shift(1) / m20.shift(1) - 1) >= 0.05) & (l <= m20 * 1.01) & (c > m20) & up,
+        "pb50": _first((l <= m50 * 1.01) & (c > m50) & up & ((l.shift(1).rolling(10).min() / m50.shift(1)) > 1.02)),
+        "pb20": _first(((h.rolling(10).max().shift(1) / m20.shift(1) - 1) >= 0.05) & (l <= m20 * 1.01) & (c > m20) & up),
         "nh": (c > p52) & (c.shift(1) <= p52.shift(1)) & (v > 1.5 * vol50),
         "brk": brk,
         "x2050": x2050,
     }
+    trend = trend_mask(d, spy)
     out = []
     for key, label, win in SIGNAL_DEFS:
         m = masks[key].iloc[-win:].fillna(False).astype(bool)
         if m.any():
             pos = int(np.where(m.values)[0][-1])
-            out.append({"k": key, "label": label, "date": m.index[pos].strftime("%Y-%m-%d"), "ago": win - 1 - pos})
+            day = m.index[pos]
+            out.append({"k": key, "label": label, "date": day.strftime("%Y-%m-%d"), "ago": win - 1 - pos,
+                        "px": round(float(c.loc[day]), 2), "trend": bool(trend.loc[day])})
     keys = {x["k"] for x in out}
     drop = set()
     if "combo" in keys:
@@ -545,7 +740,7 @@ def compute_metrics(sym: str, d: pd.DataFrame, spy_c: pd.Series, pb: dict) -> di
         "c5": close >= hi52 * 0.75,
         "c6": r126 > s126,
         "liquid": close >= MIN_PRICE and dollar_vol >= MIN_DOLLAR_VOL,
-        "signals": detect_signals(d),
+        "signals": detect_signals(d, spy),
         "ext10": close / float(c.rolling(10).mean().iloc[-1]) - 1,
         "ext50": close / m50 - 1,
     }
@@ -593,6 +788,7 @@ def etf_strength(prices: dict, spy_c: pd.Series) -> list[dict]:
 # ---------------------------------------------------------------- scan
 def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     t0 = time.time()
+    warnings: list[str] = []
 
     def p(msg, frac):
         print(f"[scan] {msg}")
@@ -600,23 +796,27 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             progress(msg, frac)
 
     p("加载股票池", 0.01)
-    uni = build_universe()
+    uni = build_universe(warnings=warnings)
+    state = load_state()
+    members = state.get("members", {})
     etfs = [BENCH] + list(SECTOR_ETF.values()) + EXTRA_ETFS
-    symbols = sorted(set(uni) | set(etfs))
+    # 名单里的旧成员一定要下载: 就算它不在股票池里了, 也得按规则跟踪到移出为止
+    symbols = sorted(set(uni) | set(etfs) | set(members))
 
     if not refresh_prices and PRICES_FILE.exists():
-        prices = pickle.load(open(PRICES_FILE, "rb"))["data"]
+        with open(PRICES_FILE, "rb") as f:
+            blob = pickle.load(f)
+        prices = blob["data"]
+        session = blob.get("session") or _naive_day(prices[BENCH].index[-1])
     else:
-        prices = download_prices(symbols, progress=p)
-    if BENCH not in prices:
-        raise RuntimeError("SPY 数据下载失败")
+        prices, session = download_prices(symbols, progress=p, warnings=warnings)
     spy_c = prices[BENCH]["Close"]
     pb = find_pullback(spy_c)
 
     p("计算趋势模板与相对强度", 0.7)
     rows, failed = [], []
     for s, d in prices.items():
-        if s in etfs:
+        if s in etfs or (session - _naive_day(d.index[-1])).days > 5:  # 停牌/退市: 价格是旧的, 不参与排名
             continue
         try:
             m = compute_metrics(s, d, spy_c, pb)
@@ -635,16 +835,24 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     df["rs"] = (0.5 * df["rs1"] + 0.25 * df["rs2"].fillna(50) + 0.25 * df["rs3"]).round(1)
     df["pass"] = df[["c1", "c2", "c3", "c4", "c5", "c6", "liquid"]].all(axis=1)
 
-    # 板块 / 细分行业 (宇宙表) + 行业内龙头 (成交额前 2 = 资金最集中的)
+    # 信号能不能高亮: 信号当天满足趋势模板 + 3M/6M 超额排名前 20% (回测用的就是这两个条件)
+    rs_bt = 0.6 * df["ex3m"].rank(pct=True) + 0.4 * df["ex6m"].rank(pct=True)
+    for s, sig in df["signals"].items():
+        for x in sig:
+            x["ok"] = bool(x.pop("trend") and rs_bt[s] >= 0.8)
+
+    # 板块 / 细分行业 (宇宙表)
     df["sector"] = [uni.get(s, {}).get("sector") for s in df.index]
     df["sub"] = [uni.get(s, {}).get("sub") for s in df.index]
     df["name"] = [uni.get(s, {}).get("name") for s in df.index]
-    df["index"] = [uni.get(s, {}).get("index") for s in df.index]
+    df["yind"] = [uni.get(s, {}).get("yind") for s in df.index]
+    df["co"] = [uni.get(s, {}).get("co") or s for s in df.index]
 
     passers = df[df["pass"]].sort_values("rs", ascending=False)
     p(f"{len(passers)} 只通过趋势模板, 拉取基本面", 0.75)
-    pool = list(passers.index)  # 全部通过者都要板块信息 (分板块排名用)
-    info = fetch_info(pool)
+    # 全部通过者 + 名单旧成员都要基本面
+    pool = list(passers.index) + [s for s in members if s in df.index and s not in passers.index]
+    info = fetch_info(pool, warnings)
     for s in pool:
         inf = info.get(s, {})
         if not df.at[s, "sector"] or df.at[s, "sector"] in ("None", "nan"):
@@ -652,12 +860,14 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             df.at[s, "sub"] = inf.get("yindustry")
         if (not df.at[s, "name"] or df.at[s, "name"] == s) and inf.get("name"):
             df.at[s, "name"] = inf.get("name")
+        if not df.at[s, "yind"]:
+            df.at[s, "yind"] = inf.get("yindustry")
 
-    # 龙头: 同一细分行业里 50 日成交额排前 2, 或者市值 >= 1000 亿
-    df["sub_dv_rank"] = df.groupby("sub")["dollar_vol"].rank(ascending=False)
-    # 同细分行业通过者里 RS 第一
+    # 龙头: 同一行业 (统一用 Yahoo 分类, 和全市场比) 里 50 日成交额排前 2 且市值 >= 100 亿, 或者市值 >= 1000 亿
+    df["sub_dv_rank"] = df.groupby("yind")["dollar_vol"].rank(ascending=False)
+    # 同行业通过者里 RS 第一
     passers = df[df["pass"]].copy()
-    passers["sub_rs_rank"] = passers.groupby("sub")["rs"].rank(ascending=False)
+    passers["sub_rs_rank"] = passers.groupby("yind")["rs"].rank(ascending=False, method="min")
     now_ms = time.time() * 1000
 
     sectors = etf_strength(prices, spy_c)
@@ -669,7 +879,7 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
         mcap = inf.get("mcap") or 0
         if (df.at[s, "sub_dv_rank"] <= 2 and mcap >= 10e9) or mcap >= 100e9:
             tags.append("龙头")
-        elif passers.at[s, "sub_rs_rank"] == 1 and mcap >= 10e9:
+        elif s in passers.index and passers.at[s, "sub_rs_rank"] == 1 and mcap >= 10e9:
             tags.append("行业RS第一")
         rg = inf.get("rev_g")
         ft = inf.get("first_trade_ms")
@@ -680,8 +890,7 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             tags.append("次新")
         return tags
 
-    cands = []
-    for s in passers.sort_values("rs", ascending=False).index:
+    def make_row(s):
         r = df.loc[s]
         inf = info.get(s, {})
         tags = tags_for(s)
@@ -694,7 +903,7 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             days_to_earn = (et - time.time()) / 86400
             if days_to_earn < -1:
                 et, days_to_earn = None, None
-        cands.append({
+        return {
             "sym": s,
             "name": r["name"],
             "sector": sec,
@@ -732,14 +941,19 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             "rs2": _sf(r["rs2"], 0),
             "rs3": _sf(r["rs3"], 0),
             "dollar_vol": _sf(r["dollar_vol"], 0),
-            "earn_date": datetime.fromtimestamp(et, tz=timezone.utc).strftime("%Y-%m-%d") if et else None,
+            "earn_date": datetime.fromtimestamp(et, tz=NY).strftime("%Y-%m-%d") if et else None,
             "earn_days": _sf(days_to_earn, 1),
             "earn_est": inf.get("earn_est"),
             "signals": r["signals"],
             "ext10": _sf(r["ext10"]),
             "ext50": _sf(r["ext50"]),
             "extended": bool(r["ext50"] > EXT50_MAX or r["ext10"] > EXT10_MAX),
-        })
+        }
+
+    # 同一家公司有两类股票 (GOOG/GOOGL) 只留成交额大的, 不占两个名额
+    ranked = passers.sort_values(["rs", "rs1_raw"], ascending=False)
+    main_class = set(ranked.sort_values("dollar_vol", ascending=False).drop_duplicates("co").index)
+    cands = [make_row(s) for s in ranked.index if s in main_class]
 
     # 选前 20: 先放龙头/成长, 不够再按 RS 补
     pref = [c for c in cands[:80] if c["preferred"]]
@@ -749,70 +963,67 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     for i, c in enumerate(top, 1):
         c["rank"] = i
     # 全体通过者 RS 排名 (用于判断"排名掉下来")
-    rs_rank_all = {s: i + 1 for i, s in enumerate(passers.sort_values("rs", ascending=False).index)}
+    rs_rank_all = {c["sym"]: i for i, c in enumerate(cands, 1)}
 
-    # ---- 分板块前 20 (只放通过 6 项条件的, 不够 20 不凑数)
-    top_set = {c["sym"] for c in top}
-    by_group, group_counts = {}, {}
-    for key, fn in [(e, lambda c, e=e: c["sector_etf"] == e) for e in SECTOR_ETF.values()] + \
-                    [(e, lambda c, e=e: c["industry_etf"] == e) for e in EXTRA_ETFS]:
-        members = [c for c in cands if fn(c)]
-        group_counts[key] = len(members)
-        rows = []
-        for i, c in enumerate(members[:TOP_N], 1):
-            r = dict(c)
-            r["rank"] = i
-            r["in_top"] = c["sym"] in top_set
-            rows.append(r)
-        by_group[key] = rows
-
-    # ---- 名单维护
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {"members": {}, "removed": []}
-    today = datetime.now().strftime("%Y-%m-%d")
+    # ---- 名单维护 (日期一律用行情日期, 和在哪个时区跑、跑几次无关)
+    today = _d(session)
     top_syms = {c["sym"] for c in top}
-    members = state.get("members", {})
-    retained, removed_now, added_now = [], [], []
+    retained, removed_now, no_data = [], [], []
     for s in list(members):
+        mem = members[s]
         if s in top_syms:
+            mem.pop("nodata_since", None)
             continue
-        if s not in df.index:
+        if s not in df.index:  # 没有行情: 明确显示出来, 两周都没有才移出
+            since = mem.setdefault("nodata_since", today)
+            if (session - pd.Timestamp(since)).days >= 14:
+                removed_now.append({"sym": s, "date": today, "name": uni.get(s, {}).get("name") or s,
+                                    "reason": f"{since} 起没有行情 (可能退市/被收购/改代码)",
+                                    "close": None, "ma50": None, "rs": None, "added": mem.get("added")})
+                members.pop(s)
+            else:
+                no_data.append(s)
             continue
+        mem.pop("nodata_since", None)
         r = df.loc[s]
-        below50 = bool(r["close"] < r["ma50"])
-        if below50:
+        if r["close"] < r["ma50"]:
             removed_now.append({
                 "sym": s, "date": today, "name": r["name"],
                 "reason": "排名跌出前 20 + 收盘跌破 50 日线",
                 "close": _sf(r["close"], 2), "ma50": _sf(r["ma50"], 2),
-                "rs": _sf(r["rs"], 1), "added": members[s].get("added"),
+                "rs": _sf(r["rs"], 1), "added": mem.get("added"),
             })
             members.pop(s)
+            continue
+        row = make_row(s)
+        rk = rs_rank_all.get(s)
+        if not r["pass"]:
+            note = "已不满足趋势模板, 仍在 50 日线上方 — 盯紧"
+        elif rk and rk <= TOP_N:
+            note = f"RS 仍排第 {rk}, 但没有龙头/成长标签, 名额让给了优先股"
         else:
-            retained.append({
-                "sym": s, "name": r["name"], "sector": r["sector"],
-                "sector_cn": SECTOR_CN.get(r["sector"], r["sector"]), "sub": r["sub"],
-                "close": _sf(r["close"], 2), "chg": _sf(r["chg"]), "ma50": _sf(r["ma50"], 2),
-                "rs": _sf(r["rs"], 1), "rs_rank": rs_rank_all.get(s),
-                "pass": bool(r["pass"]), "from_hi": _sf(r["from_hi"]),
-                "ex6m": _sf(r["ex6m"]), "added": members[s].get("added"),
-                "dist50": _sf(r["close"] / r["ma50"] - 1),
-                "signals": r["signals"],
-                "ext10": _sf(r["ext10"]), "ext50": _sf(r["ext50"]),
-                "extended": bool(r["ext50"] > EXT50_MAX or r["ext10"] > EXT10_MAX),
-                "note": "排名下滑, 仍在 50 日线上方 — 继续观察" if r["pass"] else "已不满足趋势模板, 仍在 50 日线上方 — 盯紧",
-            })
+            note = "排名下滑, 仍在 50 日线上方 — 继续观察"
+        row.update({"rs_rank": rk, "pass": bool(r["pass"]), "added": mem.get("added"),
+                    "dist50": _sf(r["close"] / r["ma50"] - 1), "note": note})
+        retained.append(row)
     for c in top:
-        if c["sym"] not in members:
-            members[c["sym"]] = {"added": today}
-            added_now.append(c["sym"])
-            c["is_new"] = True
-        else:
-            c["is_new"] = False
-        c["added"] = members[c["sym"]]["added"]
-    state["members"] = members
-    state["removed"] = (removed_now + state.get("removed", []))[:60]
-    state["last_scan"] = today
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+        members.setdefault(c["sym"], {"added": today})
+    for c in cands:
+        c["added"] = members.get(c["sym"], {}).get("added")
+        c["is_new"] = c["sym"] in top_syms and c["added"] == today
+    added_now = [c["sym"] for c in top if c["is_new"]]
+    if no_data:
+        warnings.append(f"名单里 {len(no_data)} 只今天没有行情, 无法判断去留: {', '.join(no_data)}")
+    state = {"members": members, "removed": (removed_now + state.get("removed", []))[:60],
+             "last_scan": today, "updated": time.time()}
+
+    # ---- 分板块前 20 (只放通过 6 项条件的, 不够 20 不凑数)
+    by_group, group_counts = {}, {}
+    for field, keys in (("sector_etf", SECTOR_ETF.values()), ("industry_etf", EXTRA_ETFS)):
+        for key in keys:
+            rows = [c for c in cands if c[field] == key]
+            group_counts[key] = len(rows)
+            by_group[key] = [{**c, "rank": i, "in_top": c["sym"] in top_syms} for i, c in enumerate(rows[:TOP_N], 1)]
 
     spy = spy_c
     spy_m50 = float(spy.rolling(50).mean().iloc[-1])
@@ -820,7 +1031,9 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     spy_hi = float(prices[BENCH]["High"].iloc[-252:].max())
     result = {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "data_date": _d(spy.index[-1]),
+        "generated_ts": int(time.time()),
+        "data_date": today,
+        "warnings": warnings,
         "elapsed_s": round(time.time() - t0, 1),
         "universe": len(df),
         "failed": len(failed),
@@ -843,14 +1056,15 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
         },
         "sectors": sectors,
         "watchlist": top,
-        "candidates_more": [c for c in cands if c["sym"] not in top_syms][:30],
+        "candidates_more": [c for c in cands if c["sym"] not in members][:30],
         "by_group": by_group,
         "group_counts": group_counts,
         "retained": sorted(retained, key=lambda x: -(x["rs"] or 0)),
         "removed": state["removed"],
         "added_today": added_now,
     }
-    SCAN_FILE.write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    write_json(SCAN_FILE, result, indent=1)
+    write_json(OUT / "watchlist_state.json", state, indent=1)  # 最后才存名单: 前面任何一步出错都不会改动它
     p(f"完成: {len(df)} 只股票, {result['passed']} 通过, 用时 {result['elapsed_s']}s", 1.0)
     return result
 
@@ -867,3 +1081,4 @@ if __name__ == "__main__":
         print("retained:", [x["sym"] for x in r["retained"]], "removed:", [x["sym"] for x in r["removed"][:5]])
     except Exception:
         traceback.print_exc()
+        sys.exit(1)

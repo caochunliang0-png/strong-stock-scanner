@@ -57,7 +57,9 @@ def status() -> dict:
         if GROUP not in custom:
             return {"ok": False, "group": GROUP, "error": f'Moomoo 里还没有 "{GROUP}" 自定义分组 — 请先在 App 里新建', "custom_groups": custom}
         ret, d = ctx.get_user_security(GROUP)
-        members = [] if ret != RET_OK or d is None or d.empty else [from_code(c) for c in d["code"]]
+        if ret != RET_OK:  # 读不到就停: 当成空分组会把股票重复加回去
+            return {"ok": False, "error": f"读取 {GROUP} 分组内容失败: {d}"}
+        members = [] if d is None or d.empty else [from_code(c) for c in d["code"]]
         return {"ok": True, "group": GROUP, "members": members, "last_sync": _load().get("last_sync")}
     finally:
         ctx.close()
@@ -102,6 +104,8 @@ def sync() -> dict:
     st = status()
     if not st["ok"]:
         return st
+    if not SCAN.exists():
+        return {"ok": False, "error": "还没有扫描结果, 先点重新扫描"}
     scan = json.loads(SCAN.read_text())
     members = set(st["members"])
     keep = {w["sym"] for w in scan["watchlist"]} | {w["sym"] for w in scan.get("retained", [])}

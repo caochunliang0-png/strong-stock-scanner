@@ -27,7 +27,6 @@ import scanner
 
 ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "site"
-EARN_CACHE = ROOT / "data" / "earnings_cache.json"
 REPO_URL = os.environ.get("REPO_URL", "")  # GitHub Actions 里自动传入, 用于"手动重新扫描"链接
 
 
@@ -58,34 +57,41 @@ def bars(df: pd.DataFrame, mas: list[int], keep: int) -> list[dict]:
 
 
 def batch_download(syms: list[str], **kw) -> dict[str, pd.DataFrame]:
-    out = {}
-    for i in range(0, len(syms), 120):
-        chunk = syms[i:i + 120]
-        for attempt in range(3):
+    """分批下载; 被限流漏掉的隔一会儿再单独补两轮."""
+    out: dict[str, pd.DataFrame] = {}
+    for wait in (0, 10, 30):
+        left = [s for s in syms if s not in out]
+        if not left:
+            break
+        time.sleep(wait)
+        for i in range(0, len(left), 120):
+            chunk = left[i:i + 120]
             try:
-                df = yf.download(chunk, group_by="ticker", threads=True, progress=False, **kw)
-                break
+                with scanner.YF_LOCK:
+                    df = yf.download(chunk, group_by="ticker", threads=True, progress=False, **kw)
             except Exception as e:  # noqa: BLE001
                 print("retry", e)
-                time.sleep(3 + attempt * 3)
-        else:
-            continue
-        for s in chunk:
-            try:
-                d = df[s] if isinstance(df.columns, pd.MultiIndex) else df
-                d = d.dropna(subset=["Close"])
-                if len(d):
-                    out[s] = d
-            except Exception:  # noqa: BLE001
-                pass
+                continue
+            for s in chunk:
+                try:
+                    d = df[s] if isinstance(df.columns, pd.MultiIndex) else df
+                    d = d.dropna(subset=["Close"])
+                    if len(d):
+                        out[s] = d
+                except Exception:  # noqa: BLE001
+                    pass
     return out
 
 
-def intraday_payload(df: pd.DataFrame, sym: str) -> dict | None:
+def intraday_payload(df: pd.DataFrame, sym: str, session) -> dict | None:
     if df is None or df.empty:
         return None
     df = df.copy()
     df.index = df.index.tz_convert("America/New_York")
+    # 只画到最近一个已收盘的交易日: 云端任务常常拖到次日盘前才跑, 否则只剩几根盘前的点
+    df = df[[d.date() <= session.date() for d in df.index]]
+    if df.empty:
+        return None
     days = sorted({d.date() for d in df.index})
     day = df[[d.date() == days[-1] for d in df.index]]
     prev_close = None
@@ -111,7 +117,7 @@ def intraday_payload(df: pd.DataFrame, sym: str) -> dict | None:
 
 
 def past_earnings(syms: list[str]) -> dict[str, list[str]]:
-    cache = json.loads(EARN_CACHE.read_text()) if EARN_CACHE.exists() else {}
+    cache = scanner.load_symbol_cache("earnings_cache.json")
     now = time.time()
     todo = [s for s in syms if now - cache.get(s, {}).get("_ts", 0) > 5 * 86400]
 
@@ -121,14 +127,17 @@ def past_earnings(syms: list[str]) -> dict[str, list[str]]:
             nowts = pd.Timestamp.now(tz=ed.index.tz)
             return s, sorted({t.strftime("%Y-%m-%d") for t in ed.index if t <= nowts})
         except Exception:  # noqa: BLE001
-            return s, cache.get(s, {}).get("past", [])
+            return s, None
 
     if todo:
-        print(f"earnings dates: {len(todo)} symbols")
+        ok = 0
         with ThreadPoolExecutor(6) as ex:
             for s, past in ex.map(one, todo):
-                cache[s] = {"_ts": now, "past": past}
-        EARN_CACHE.write_text(json.dumps(cache))
+                if past:  # 失败的保留旧数据, 下次再试
+                    cache[s] = {"_ts": now, "past": past}
+                    ok += 1
+        print(f"earnings dates: {ok}/{len(todo)} updated")
+        scanner.write_json(scanner.OUT / "earnings_cache.json", cache)
     return {s: cache.get(s, {}).get("past", []) for s in syms}
 
 
@@ -136,19 +145,25 @@ def main():
     cached = "--cached" in sys.argv
     t0 = time.time()
     scan = scanner.run_scan(refresh_prices=not cached)
-    prices = pickle.load(open(scanner.PRICES_FILE, "rb"))["data"]
+    with open(scanner.PRICES_FILE, "rb") as f:
+        prices = pickle.load(f)["data"]
+    session = pd.Timestamp(scan["data_date"])
 
-    rows = scan["watchlist"] + scan.get("retained", []) + scan.get("candidates_more", []) + scan.get("removed", [])
+    rows = scan["watchlist"] + scan["retained"] + scan["candidates_more"] + scan["removed"]
     for g in scan.get("by_group", {}).values():
         rows += g
     syms = sorted({r["sym"] for r in rows})
     print(f"building charts for {len(syms)} symbols")
 
     weekly = batch_download(syms, period="10y", interval="1wk", auto_adjust=True)
+    n_weekly = len(weekly)
+    weekly = {s: scanner.sync_week(weekly.get(s), prices.get(s)) for s in syms}  # 还是没有的, 用两年日线合成周线
     intra = batch_download(syms, period="5d", interval="5m", prepost=True, auto_adjust=False)
     earn = past_earnings(syms)
     nxt = {r["sym"]: r.get("earn_date") for r in rows if r.get("earn_date")}
 
+    if n_weekly < 0.8 * len(syms) or len(intra) < 0.8 * len(syms):
+        scan["warnings"].append(f"图表数据不全: 周K {n_weekly}/{len(syms)}, 分时 {len(intra)}/{len(syms)}")
     if SITE.exists():
         shutil.rmtree(SITE)
     (SITE / "c").mkdir(parents=True)
@@ -164,7 +179,7 @@ def main():
         if w is not None and len(w) > 10:
             payload["w"] = {"sym": s, "tf": "w", "mas": [10, 20, 40], "bars": bars(w, [10, 20, 40], 260), "earnings": e}
         try:
-            ip = intraday_payload(intra.get(s), s)
+            ip = intraday_payload(intra.get(s), s, session)
         except Exception:  # noqa: BLE001
             ip = None
         if ip:

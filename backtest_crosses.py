@@ -25,6 +25,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+import scanner
+
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data" / "prices_6y.pkl"
 OUT = ROOT / "data" / "backtest_crosses.json"
@@ -36,7 +38,7 @@ ETFS = {"SPY", "XLK", "XLC", "XLY", "XLP", "XLE", "XLF", "XLV", "XLI", "XLB", "X
 def load_prices(cached: bool) -> dict[str, pd.DataFrame]:
     if cached and CACHE.exists():
         return pickle.load(open(CACHE, "rb"))
-    uni = json.loads((ROOT / "data" / "universe.json").read_text())["symbols"]
+    uni = scanner.build_universe()
     syms = sorted(set(uni) | {"SPY"})
     out = {}
     for i in range(0, len(syms), 150):
@@ -54,17 +56,21 @@ def load_prices(cached: bool) -> dict[str, pd.DataFrame]:
             continue
         for s in batch:
             try:
-                d = df[s][["High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+                d = df[s][["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
                 if len(d) > 300:
                     out[s] = d.astype("float32")
             except Exception:  # noqa: BLE001
                 pass
-    pickle.dump(out, open(CACHE, "wb"))
+    with open(CACHE, "wb") as f:
+        pickle.dump(out, f)
     return out
 
 
 def main():
     P = load_prices("--cached" in sys.argv)
+    if "--download-only" in sys.argv:
+        print(len(P), "stocks saved")
+        return
     spy = P["SPY"]["Close"].astype(float)
     syms = [s for s in P if s not in ETFS]
     print(f"{len(syms)} stocks, {spy.index[0].date()} → {spy.index[-1].date()}")

@@ -34,6 +34,7 @@ PORT = 8765
 
 _cache: dict[str, tuple[float, object]] = {}
 _lock = threading.Lock()
+_scan_lock = threading.Lock()
 status = {"running": False, "msg": "空闲", "frac": 0.0, "error": None, "started": None}
 
 
@@ -57,11 +58,25 @@ def _f(x, nd=4):
     return None if math.isnan(x) or math.isinf(x) else round(x, nd)
 
 
-def _flat(df: pd.DataFrame) -> pd.DataFrame:
-    if isinstance(df.columns, pd.MultiIndex):
-        df = df.copy()
-        df.columns = df.columns.get_level_values(0)
-    return df
+def history(sym: str, **kw) -> pd.DataFrame:
+    """单只股票的 K 线. 用 Ticker.history (线程安全, 不会和正在跑的扫描互相干扰), 被限流就等几秒重试."""
+    err = None
+    for wait in (0, 2, 5):
+        time.sleep(wait)
+        try:
+            df = yf.Ticker(sym).history(**kw)
+            df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+            if len(df):
+                return df
+        except Exception as e:  # noqa: BLE001
+            err = e
+    if err is not None and "rate" in str(err).lower():
+        raise ValueError("Yahoo 限流, 过一会儿再点开试试")
+    raise ValueError(f"{sym}: 无数据")
+
+
+def _session() -> pd.Timestamp:
+    return cached("session", 600, scanner.last_session)
 
 
 def earnings_dates(sym: str) -> dict:
@@ -83,24 +98,39 @@ def earnings_dates(sym: str) -> dict:
             info = scanner.fetch_info([sym]).get(sym, {})
             if info.get("earn_ts") and info["earn_ts"] > time.time() - 86400:
                 nxt = pd.Timestamp(info["earn_ts"], unit="s").strftime("%Y-%m-%d")
+        if not past and nxt is None:
+            raise LookupError(sym)  # 没拿到就不缓存, 下次再试
         return {"past": sorted(set(past)), "next": nxt}
 
-    return cached(f"earn:{sym}", 6 * 3600, go)
+    try:
+        return cached(f"earn:{sym}", 6 * 3600, go)
+    except LookupError:
+        return {"past": [], "next": None}
+
+
+def daily(sym: str) -> pd.DataFrame:
+    """日线; 最新一个已收盘的交易日缺失时用小时线补上, 和扫描结果保持一致."""
+    def go():
+        df = history(sym, period="3y", interval="1d", auto_adjust=True)
+        if scanner._naive_day(df.index[-1]) < _session():
+            box = {sym: df}
+            scanner.finalize_days(box, _session())
+            df = box[sym]
+        return df
+
+    return cached(f"daily:{sym}", 120, go).copy()
 
 
 def chart(sym: str, tf: str) -> dict:
     def go():
         if tf == "w":
-            df = _flat(yf.download(sym, period="10y", interval="1wk", auto_adjust=True, progress=False))
+            df = scanner.sync_week(history(sym, period="10y", interval="1wk", auto_adjust=True), daily(sym))
             mas = [10, 20, 40]
             keep = 260
         else:
-            df = _flat(yf.download(sym, period="3y", interval="1d", auto_adjust=True, progress=False))
+            df = daily(sym)
             mas = [10, 20, 50, 200]
             keep = 520
-        df = df.dropna(subset=["Close"])
-        if df.empty:
-            raise ValueError(f"{sym}: 无数据")
         c = df["Close"]
         out = {"sym": sym, "tf": tf, "mas": mas}
         for m in mas:
@@ -125,10 +155,7 @@ def chart(sym: str, tf: str) -> dict:
 
 def intraday(sym: str) -> dict:
     def go():
-        df = _flat(yf.download(sym, period="5d", interval="5m", prepost=True, auto_adjust=False, progress=False))
-        df = df.dropna(subset=["Close"])
-        if df.empty:
-            raise ValueError(f"{sym}: 无分时数据")
+        df = history(sym, period="5d", interval="5m", prepost=True, auto_adjust=False)
         idx = df.index.tz_convert("America/New_York")
         df.index = idx
         last_day = idx[-1].date()
@@ -163,7 +190,8 @@ def quotes(syms: list[str]) -> dict:
     syms = [s for s in syms if s][:80]
 
     def go():
-        df = yf.download(syms, period="5d", interval="1d", auto_adjust=True, group_by="ticker", progress=False, threads=True)
+        with scanner.YF_LOCK:
+            df = yf.download(syms, period="5d", interval="1d", auto_adjust=True, group_by="ticker", progress=False, threads=True)
         out = {}
         for s in syms:
             try:
@@ -178,14 +206,15 @@ def quotes(syms: list[str]) -> dict:
 
 
 def start_scan():
-    if status["running"]:
-        return False
+    with _scan_lock:  # 连点两次也只跑一个
+        if status["running"]:
+            return False
+        status.update(running=True, error=None, started=time.time(), msg="开始扫描", frac=0.0)
 
     def prog(msg, frac):
         status.update(msg=msg, frac=frac)
 
     def job():
-        status.update(running=True, error=None, started=time.time(), msg="开始扫描", frac=0)
         try:
             scanner.run_scan(progress=prog)
             status.update(msg="完成", frac=1.0)
@@ -201,7 +230,7 @@ def start_scan():
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):  # quieter
-        if "/api/" in (a[0] if a else ""):
+        if "/api/" in str(a[0] if a else ""):
             return
         super().log_message(fmt, *a)
 
@@ -214,7 +243,15 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _local(self) -> bool:
+        """只接受本机页面发来的请求 — 否则你打开的任何网页都能偷偷触发 Moomoo 同步."""
+        ok = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+        origin = self.headers.get("Origin")
+        return self.headers.get("Host") in ok and (not origin or urlparse(origin).netloc in ok)
+
     def do_POST(self):
+        if not self._local():
+            return self._send(403, {"ok": False, "error": "forbidden"})
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
@@ -231,6 +268,8 @@ class H(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_GET(self):
+        if not self._local():
+            return self._send(403, {"error": "forbidden"})
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         sym = q.get("sym", "").upper().strip()

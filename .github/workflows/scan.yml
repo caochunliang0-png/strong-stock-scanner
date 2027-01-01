@@ -2,8 +2,10 @@ name: scan
 
 on:
   schedule:
-    # 周一到周五 22:30 UTC = 美东收盘后 (冬令时 17:30 / 夏令时 18:30), 墨尔本次日早上
-    - cron: "30 22 * * 1-5"
+    # 周一到周五 21:43 UTC = 美东收盘后 (冬令时 16:43 / 夏令时 17:43).
+    # GitHub 的定时任务会排队, 实测常晚 3-6 小时 (偶尔十几小时), 所以结果一般墨尔本中午到下午才出来.
+    # 避开整点和半点, 排队少一些. 晚到盘中才跑也没关系: 扫描只用已收盘的日线.
+    - cron: "43 21 * * 1-5"
   workflow_dispatch: {}   # 可以在 GitHub 网页 / App 里手动点 "Run workflow"
   push:                   # 改了代码就重新生成一次 (机器人自己提交的名单记录不会触发)
     branches: [main]
@@ -40,7 +42,8 @@ jobs:
           git add data/watchlist_state.json data/info_cache.json data/universe.json data/earnings_cache.json
           if ! git diff --cached --quiet; then
             git commit -m "scan $(date -u +%F)"
-            git push
+            # 扫描期间如果有人推了代码, 先合并再推, 免得整次更新作废
+            for i in 1 2 3; do git pull --rebase origin main && git push && break; sleep 5; [ "$i" = 3 ] && exit 1; done
           fi
       - uses: actions/upload-pages-artifact@v3
         with:
