@@ -227,16 +227,18 @@ def _yahoo_universe() -> tuple[list[dict], dict[str, tuple[str, str]], int]:
     """(市值 >= $20 亿的美股, {sym: (Yahoo 板块, Yahoo 行业)}, 失败的行业数)."""
     from yfinance import EquityQuery as Q
     us = [Q("eq", ["region", "us"]), Q("is-in", ["exchange", "NMS", "NYQ", "NGM", "NCM", "ASE", "BTS"])]
-    big = _screen(Q("and", us + [Q("gte", ["intradaymarketcap", MIN_MCAP])]))
+    big = {x["symbol"]: x for x in _screen(Q("and", us + [Q("gte", ["intradaymarketcap", MIN_MCAP])]))}
     cls, bad = {}, 0
     for sec, inds in us[0].valid_values["industry"].items():
         for ind in inds:
             try:
                 for x in _screen(Q("and", us + [Q("gte", ["intradaymarketcap", 3e8]), Q("eq", ["industry", ind])])):
                     cls[x["symbol"]] = (sec, ind.replace("—", " - "))  # 和 .info / INDUSTRY_ETF 的写法统一
+                    if (x.get("marketCap") or 0) >= MIN_MCAP:  # 大列表翻页时偶尔漏几只, 用分行业的结果补上
+                        big.setdefault(x["symbol"], x)
             except Exception:  # noqa: BLE001
                 bad += 1
-    return big, cls, bad
+    return list(big.values()), cls, bad
 
 
 def build_universe(force: bool = False, warnings: list | None = None) -> dict:
@@ -278,7 +280,11 @@ def build_universe(force: bool = False, warnings: list | None = None) -> dict:
         for x in big:
             s = x["symbol"]
             sec, ind = cls.get(s, (None, None))
-            if _PREFERRED.search(s) or ind in (None, "Shell Companies"):
+            if _PREFERRED.search(s) or ind == "Shell Companies":
+                continue
+            if ind is None:  # 这个行业的查询失败了: 沿用上次的分类; 从没分类过的是债券之类, 不要
+                if s in prev:
+                    syms.setdefault(s, prev[s])
                 continue
             nm = x.get("longName") or x.get("shortName") or s
             syms.setdefault(s, {"name": nm, "sector": YAHOO_SECTOR_MAP.get(sec), "sub": ind, "index": "ALLUS"})
