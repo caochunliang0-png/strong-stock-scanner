@@ -15,7 +15,7 @@ API:
 from __future__ import annotations
 
 import json
-import math
+import pickle
 import threading
 import time
 import traceback
@@ -26,8 +26,11 @@ from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import yfinance as yf
 
+import chartdata
 import moomoo_sync
 import scanner
+import stages
+from chartdata import num
 
 ROOT = Path(__file__).resolve().parent
 PORT = 8765
@@ -50,14 +53,6 @@ def cached(key: str, ttl: float, fn):
     return val
 
 
-def _f(x, nd=4):
-    try:
-        x = float(x)
-    except Exception:  # noqa: BLE001
-        return None
-    return None if math.isnan(x) or math.isinf(x) else round(x, nd)
-
-
 def history(sym: str, **kw) -> pd.DataFrame:
     """单只股票的 K 线. 用 Ticker.history (线程安全, 不会和正在跑的扫描互相干扰), 被限流就等几秒重试."""
     err = None
@@ -76,34 +71,33 @@ def history(sym: str, **kw) -> pd.DataFrame:
 
 
 def _session() -> pd.Timestamp:
-    return cached("session", 600, scanner.last_session)
+    try:
+        return cached("session", 600, scanner.last_session)
+    except Exception:  # noqa: BLE001
+        return pd.Timestamp(saved("SPY").index[-1])
+
+
+def saved(sym: str) -> pd.DataFrame:
+    """扫描时存下来的 3 年日线 (data/prices.pkl) — Yahoo 限流时图表照样能开."""
+    def go():
+        with open(scanner.PRICES_FILE, "rb") as f:
+            return pickle.load(f)["data"]
+
+    return cached(f"saved:{int(scanner.PRICES_FILE.stat().st_mtime)}", 86400, go)[sym].copy()
 
 
 def earnings_dates(sym: str) -> dict:
+    """过去的财报日和扫描用同一份缓存, 阶段判定才会一致; 下次财报日看基本面缓存."""
     def go():
-        past, nxt = [], None
-        try:
-            ed = yf.Ticker(sym).get_earnings_dates(limit=16)
-            if ed is not None and len(ed):
-                now = pd.Timestamp.now(tz=ed.index.tz)
-                for ts in ed.index:
-                    d = ts.strftime("%Y-%m-%d")
-                    if ts <= now:
-                        past.append(d)
-                    elif nxt is None or d < nxt:
-                        nxt = d
-        except Exception:  # noqa: BLE001
-            pass
-        if nxt is None:
-            info = scanner.fetch_info([sym]).get(sym, {})
-            if info.get("earn_ts") and info["earn_ts"] > time.time() - 86400:
-                nxt = pd.Timestamp(info["earn_ts"], unit="s").strftime("%Y-%m-%d")
+        past = scanner.past_earnings([sym])[sym]
+        ts = scanner.fetch_info([sym]).get(sym, {}).get("earn_ts")
+        nxt = pd.Timestamp(ts, unit="s").strftime("%Y-%m-%d") if ts and ts > time.time() - 86400 else None
         if not past and nxt is None:
             raise LookupError(sym)  # 没拿到就不缓存, 下次再试
-        return {"past": sorted(set(past)), "next": nxt}
+        return {"past": past, "next": nxt}
 
     try:
-        return cached(f"earn:{sym}", 6 * 3600, go)
+        return cached(f"earn:{sym}", 3600, go)
     except LookupError:
         return {"past": [], "next": None}
 
@@ -111,7 +105,14 @@ def earnings_dates(sym: str) -> dict:
 def daily(sym: str) -> pd.DataFrame:
     """日线; 最新一个已收盘的交易日缺失时用小时线补上, 和扫描结果保持一致."""
     def go():
-        df = history(sym, period="3y", interval="1d", auto_adjust=True)
+        try:
+            df = history(sym, period="3y", interval="1d", auto_adjust=True)
+        except ValueError:
+            try:
+                return saved(sym)
+            except (OSError, KeyError):
+                pass
+            raise
         if scanner._naive_day(df.index[-1]) < _session():
             box = {sym: df}
             scanner.finalize_days(box, _session())
@@ -123,32 +124,15 @@ def daily(sym: str) -> pd.DataFrame:
 
 def chart(sym: str, tf: str) -> dict:
     def go():
+        d, e = daily(sym), earnings_dates(sym)
         if tf == "w":
-            df = scanner.sync_week(history(sym, period="10y", interval="1wk", auto_adjust=True), daily(sym))
-            mas = [10, 20, 40]
-            keep = 260
-        else:
-            df = daily(sym)
-            mas = [10, 20, 50, 200]
-            keep = 520
-        c = df["Close"]
-        out = {"sym": sym, "tf": tf, "mas": mas}
-        for m in mas:
-            df[f"ma{m}"] = c.rolling(m).mean()
-        df["mavol20"] = df["Volume"].rolling(20).mean()
-        tr = pd.concat([df["High"] - df["Low"], (df["High"] - c.shift()).abs(), (df["Low"] - c.shift()).abs()], axis=1).max(axis=1)
-        df["atr14"] = tr.rolling(14).mean()
-        df = df.iloc[-keep:]
-        bars = []
-        for ts, r in df.iterrows():
-            b = {"t": ts.strftime("%Y-%m-%d"), "o": _f(r["Open"], 3), "h": _f(r["High"], 3), "l": _f(r["Low"], 3),
-                 "c": _f(r["Close"], 3), "v": _f(r["Volume"], 0), "mv": _f(r["mavol20"], 0), "atr": _f(r["atr14"], 3)}
-            for m in mas:
-                b[f"ma{m}"] = _f(r[f"ma{m}"], 3)
-            bars.append(b)
-        out["bars"] = bars
-        out["earnings"] = earnings_dates(sym)
-        return out
+            try:
+                w = history(sym, period="10y", interval="1wk", auto_adjust=True)
+            except ValueError:
+                w = None  # 限流: 用 3 年日线合成周线
+            w = scanner.sync_week(w, d)
+            return chartdata.weekly(sym, w, d, e, stages.week_complete(_session()))
+        return chartdata.daily(sym, d, e, keep=520)
 
     return cached(f"chart:{sym}:{tf}", 120, go)
 
@@ -173,15 +157,15 @@ def intraday(sym: str) -> dict:
             sess = "pre" if hm < 570 else ("post" if hm >= 960 else "reg")
             # 时间戳平移成纽约本地时间显示 (图表库按 UTC 画)
             local = int(ts.tz_localize(None).timestamp())
-            pts.append({"t": local, "o": _f(r["Open"], 3), "h": _f(r["High"], 3), "l": _f(r["Low"], 3), "c": _f(r["Close"], 3),
-                        "v": _f(r["Volume"], 0), "s": sess})
+            pts.append({"t": local, "o": num(r["Open"], 3), "h": num(r["High"], 3), "l": num(r["Low"], 3), "c": num(r["Close"], 3),
+                        "v": num(r["Volume"], 0), "s": sess})
         reg = day.between_time("09:30", "15:55")
         vwap = None
         if len(reg) and reg["Volume"].sum() > 0:
             tp = (reg["High"] + reg["Low"] + reg["Close"]) / 3
             vw = (tp * reg["Volume"]).cumsum() / reg["Volume"].cumsum()
-            vwap = [{"t": int(ts.tz_localize(None).timestamp()), "v": _f(x, 3)} for ts, x in vw.items()]
-        return {"sym": sym, "date": str(last_day), "prev_close": _f(prev_close, 3), "points": pts, "vwap": vwap}
+            vwap = [{"t": int(ts.tz_localize(None).timestamp()), "v": num(x, 3)} for ts, x in vw.items()]
+        return {"sym": sym, "date": str(last_day), "prev_close": num(prev_close, 3), "points": pts, "vwap": vwap}
 
     return cached(f"intra:{sym}", 60, go)
 
@@ -197,7 +181,7 @@ def quotes(syms: list[str]) -> dict:
             try:
                 d = df[s] if isinstance(df.columns, pd.MultiIndex) else df
                 c = d["Close"].dropna()
-                out[s] = {"price": _f(c.iloc[-1], 3), "chg": _f(c.iloc[-1] / c.iloc[-2] - 1), "date": c.index[-1].strftime("%Y-%m-%d")}
+                out[s] = {"price": num(c.iloc[-1], 3), "chg": num(c.iloc[-1] / c.iloc[-2] - 1, 4), "date": c.index[-1].strftime("%Y-%m-%d")}
             except Exception:  # noqa: BLE001
                 pass
         return out

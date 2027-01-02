@@ -16,6 +16,8 @@
   RS2 回调抗跌 25%  — 最近一次 SPY 回调 (峰值->谷底) 期间, 个股涨跌 - SPY 涨跌
   RS3 新高领先 25%  — SPY 谷底之后谁先创 52 周新高; SPY 还没回前高就创新高 = 领先
 
+阶段判定 (stages.py, 用 EMA): 每只股票标日线 / 周线第几阶段, 找 1→2 转折、VCP、缩量回踩. 不影响上面的筛选和排名.
+
 名单维护:
   - 每次扫描取综合 RS 前 20 (优先板块龙头 / 新兴成长)
   - 旧成员: 排名掉出前 20 且 收盘 < 50 日线 -> 移出; 只满足其一则保留观察
@@ -45,6 +47,9 @@ import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
+
+import stages
+import themes
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -408,25 +413,28 @@ def sync_week(w: pd.DataFrame | None, d: pd.DataFrame | None) -> pd.DataFrame | 
         return wk
     wk = wk.iloc[-2:]
     w = w[list(wk.columns)].copy()
-    w.index = pd.DatetimeIndex([_naive_day(x) for x in w.index])
+    day = pd.DatetimeIndex([_naive_day(x) for x in w.index])
+    # Yahoo 有时把一周标成周日 (= 下一个周一那周): 统一成周一, 不然会和下面重算的两周重复
+    w.index = day + pd.to_timedelta([(7 - x) if x >= 5 else -x for x in day.weekday], unit="D")
+    w = w[~w.index.duplicated(keep="last")]
     return pd.concat([w[w.index < wk.index[0]], wk])
 
 
 def download_prices(symbols: list[str], progress=None, warnings: list | None = None) -> tuple[dict[str, pd.DataFrame], pd.Timestamp]:
-    """两年日线 OHLCV (前复权), 只含已收盘的交易日. 覆盖率太低就报错, 不用残缺数据更新名单."""
+    """三年日线 OHLCV (前复权), 只含已收盘的交易日. 覆盖率太低就报错, 不用残缺数据更新名单."""
     warnings = warnings if warnings is not None else []
     out: dict[str, pd.DataFrame] = {}
     batches = [symbols[i:i + 150] for i in range(0, len(symbols), 150)]
     for bi, batch in enumerate(batches):
         if progress:
             progress(f"下载行情 {bi + 1}/{len(batches)}", 0.05 + 0.55 * bi / len(batches))
-        out.update(_dl(batch, period="2y", interval="1d"))
+        out.update(_dl(batch, period="3y", interval="1d"))
     missing = [s for s in symbols if s not in out]
     if missing:  # 限流时会漏一批, 再试一次
         if progress:
             progress(f"重试 {len(missing)} 只漏下的", 0.62)
         for i in range(0, len(missing), 100):
-            out.update(_dl(missing[i:i + 100], period="2y", interval="1d"))
+            out.update(_dl(missing[i:i + 100], period="3y", interval="1d"))
     cover = len(out) / max(1, len(symbols))
     print(f"[prices] {len(out)}/{len(symbols)} ({cover:.0%}), 没有数据: {[s for s in symbols if s not in out][:30]}")
     if cover < 0.85 or BENCH not in out:
@@ -450,6 +458,8 @@ def download_prices(symbols: list[str], progress=None, warnings: list | None = N
 # ---------------------------------------------------------------- info (market cap / growth / earnings)
 def _info_due(c: dict, now: float) -> bool:
     """财报临近 (21 天内) 或刚过的每天更新, 其余 3 天一次 — 请求少了就不容易被限流."""
+    if c.get("kwv") != themes.KW_VER:  # 还没从公司简介里提取过主题
+        return True
     et = c.get("earn_ts")
     soon = et is None or et - now < 21 * 86400
     return now - c.get("_ts", 0) > (20 if soon else 72) * 3600
@@ -478,6 +488,8 @@ def fetch_info(symbols: list[str], warnings: list | None = None) -> dict:
             "earn_ts": inf.get("earningsTimestampStart") or inf.get("earningsTimestamp"),
             "earn_est": inf.get("isEarningsDateEstimate"),
             "first_trade_ms": inf.get("firstTradeDateMilliseconds"),
+            "kw": themes.from_text(inf.get("longBusinessSummary")),
+            "kwv": themes.KW_VER,
         }
 
     got = {}
@@ -499,6 +511,42 @@ def fetch_info(symbols: list[str], warnings: list | None = None) -> dict:
     if len(blank) > max(5, 0.05 * len(symbols)) and warnings is not None:
         warnings.append(f"{len(blank)} 只股票拿不到市值/增速 (Yahoo 限流), 龙头/成长标签可能不全")
     return {s: cache.get(s, {}) for s in symbols}
+
+
+def past_earnings(syms: list[str]) -> dict[str, list[str]]:
+    """过去的财报公布日 (约 3 年). 一季才多一次, 所以上次财报满 75 天后才重新查, 平时不发请求."""
+    cache = load_symbol_cache("earnings_cache.json")
+    now = time.time()
+
+    def due(s):
+        c = cache.get(s, {})
+        if not c.get("past"):
+            return now - c.get("_ts", 0) > 86400
+        age = (pd.Timestamp.now() - pd.Timestamp(c["past"][-1])).days
+        return age >= 75 and now - c.get("_ts", 0) > 20 * 3600
+
+    def one(s):
+        try:
+            ed = yf.Ticker(s).get_earnings_dates(limit=14)
+            nowts = pd.Timestamp.now(tz=ed.index.tz)
+            return s, sorted({t.strftime("%Y-%m-%d") for t in ed.index if t <= nowts})
+        except Exception:  # noqa: BLE001
+            return s, None
+
+    todo = [s for s in dict.fromkeys(syms) if due(s)]
+    if todo:
+        got = {}
+        with ThreadPoolExecutor(5) as ex:
+            for s, past in ex.map(one, todo):
+                if past:  # 失败的保留旧数据, 下次再试
+                    got[s] = {"_ts": now, "past": past}
+        print(f"[earnings] 需更新 {len(todo)}, 成功 {len(got)}")
+        if got:
+            with _io_lock:
+                cache = load_symbol_cache("earnings_cache.json")
+                cache.update(got)
+                write_json(OUT / "earnings_cache.json", cache)
+    return {s: cache.get(s, {}).get("past", []) for s in syms}
 
 
 # ---------------------------------------------------------------- market pullback detection
@@ -657,8 +705,79 @@ def detect_signals(d: pd.DataFrame, spy: pd.Series) -> list[dict]:
     return [x for x in out if x["k"] not in drop]
 
 
+# ---------------------------------------------------------------- 四阶段 / 1→2 / VCP / 缩量回踩
+# backtest_stages.py 的 5 年回测 (周线第二阶段 + 大盘绿灯, 次日开盘买, 规则同上):
+#   第二阶段里随便哪天买 +0.71%/笔; 1→2 转折 +0.56% (2,017 次); 缩量回踩 +0.41% (5,343 次); VCP +0.07% (只有 56 次)
+#   黄灯和红灯时四样全是亏的. 结论: 有用的是"第二阶段 + 绿灯", 这三种买点本身没有额外加分 -> 不做"回测支持"的高亮
+# 改了 stages.py 的定义或重跑回测, dashboard.html 里的 RT 数字要一起改
+RULE_SIGNALS = [("s12", "1→2 转折", stages.RECENT), ("vcp", "VCP 突破", 5), ("dpb", "缩量回踩", 3)]
+
+
+def deal_pinned(d: pd.DataFrame) -> bool:
+    """疑似正在被收购: 一年内某天大涨 >=7%, 之后股价几乎不动 (近 15 天日均振幅 <0.72%) — 价格被收购价钉住, 没有波段空间.
+    这种"很窄 + 缩量"看着像 VCP 最后一次收缩, 其实不是. 只看价格推断的, 不是公告."""
+    t = d.iloc[-15:]
+    rng = float(((t["High"] - t["Low"]) / t["Close"]).mean())
+    return rng < 0.005 or (rng < 0.0072 and float(d["Close"].pct_change().iloc[-250:].max()) >= 0.07)
+
+
+def stage_info(d: pd.DataFrame, earn=(), week_done: bool = True) -> dict | None:
+    """日线 / 周线现在第几阶段 + 按准则的买点."""
+    r = stages.analyze(d, earn, hist=25)
+    if r is None:
+        return None
+    w = stages.analyze_weekly(stages.to_weekly(d), week_done)
+    idx, n, f = d.index, len(d), r["f"]
+    day = lambda t: idx[t].strftime("%Y-%m-%d")  # noqa: E731
+    lows, close = f["l"], f["c"]
+
+    t0 = r["events"][-1]["t"] if r["events"] else None
+    out = {"d": int(r["st"][-1]), "d_since": day(t0) if t0 is not None else None, "d_n": n - t0 if t0 is not None else None,
+           "pend": bool(r["pend"][-1]), "below50": int(r["below"][-1]), "dist50": int(f["dist50"][-1]),
+           "s50": _sf(f["s50"][-1]), "s200": _sf(f["s200"][-1]), "rvol": _sf(f["rvol"][-1]),
+           "e50": _sf(f["e50"][-1], 2), "e200": _sf(f["e200"][-1], 2), "w": None, "w_since": None, "w_n": None}
+    if w is not None:
+        out["w"] = int(w["st"][-1])
+        t1 = w["events"][-1]["t"] if w["events"] else None
+        if t1 is not None:
+            out["w_since"], out["w_n"] = w["f"]["idx"][t1].strftime("%Y-%m-%d"), len(w["st"]) - t1
+    out["pin"] = pinned = deal_pinned(d)
+    sig = []
+
+    def add(k, t, stop, **kw):
+        label, win = next((a, b) for key, a, b in RULE_SIGNALS if key == k)
+        if n - 1 - t < win:
+            sig.append({"k": k, "label": label, "date": day(t), "ago": n - 1 - t, "px": round(float(close[t]), 2),
+                        "stop": round(float(stop), 2), "risk": _sf(1 - stop / close[t]), **kw})
+
+    ev = [e for e in r["events"] if e["k"] == "s12"]
+    if ev and out["d"] == 2 and not pinned:
+        e = ev[-1]
+        t = e["t"]
+        add("s12", t, lows[max(0, t - 9):t + 1].min() * 0.99, base=bool(e["base"]), via=e["via"], brk=day(e["brk"]),
+            pivot=_sf(e["top"], 2))
+    if r["vcps"] and not pinned:
+        v = r["vcps"][-1]
+        add("vcp", v["t"], v["stop"], pivot=round(v["pivot"], 2), legs=len(v["legs"]))
+    if r["dry"] and not pinned:
+        v = r["dry"][-1]
+        add("dpb", v["t"], v["stop"], ma=v["ma"], rv=_sf(v["rv"], 2))
+    out["sig"] = sig
+    v = None if pinned else r["setup"]
+    out["setup"] = {"pivot": round(v["pivot"], 2), "stop": round(v["stop"], 2), "risk": _sf(v["risk"]), "gap": _sf(v["gap"]),
+                    "legs": [{"dep": _sf(x["dep"]), "rv": _sf(x["rv"], 2)} for x in v["legs"]]} if v else None
+    return out
+
+
 # ---------------------------------------------------------------- core metrics
-def compute_metrics(sym: str, d: pd.DataFrame, spy_c: pd.Series, pb: dict) -> dict | None:
+def atr14(d: pd.DataFrame) -> float:
+    """14 日平均真实波幅 (简单平均, 和图上的 ATR14 一样)."""
+    pc = d["Close"].shift()
+    tr = pd.concat([d["High"] - d["Low"], (d["High"] - pc).abs(), (d["Low"] - pc).abs()], axis=1).max(axis=1)
+    return float(tr.iloc[-14:].mean())
+
+
+def compute_metrics(sym: str, d: pd.DataFrame, spy_c: pd.Series, pb: dict, earn=(), week_done: bool = True) -> dict | None:
     c, h, l, v = d["Close"], d["High"], d["Low"], d["Volume"]
     if len(c) < 230:
         return None
@@ -747,8 +866,10 @@ def compute_metrics(sym: str, d: pd.DataFrame, spy_c: pd.Series, pb: dict) -> di
         "c6": r126 > s126,
         "liquid": close >= MIN_PRICE and dollar_vol >= MIN_DOLLAR_VOL,
         "signals": detect_signals(d, spy),
+        "stg": stage_info(d, earn, week_done),
         "ext10": close / float(c.rolling(10).mean().iloc[-1]) - 1,
         "ext50": close / m50 - 1,
+        "atr": atr14(d),
     }
 
 
@@ -819,13 +940,15 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     spy_c = prices[BENCH]["Close"]
     pb = find_pullback(spy_c)
 
-    p("计算趋势模板与相对强度", 0.7)
+    p("计算趋势模板、相对强度和阶段", 0.68)
+    week_done = stages.week_complete(session)
+    known = {s: c.get("past", []) for s, c in load_symbol_cache("earnings_cache.json").items()}
     rows, failed = [], []
     for s, d in prices.items():
         if s in etfs or (session - _naive_day(d.index[-1])).days > 5:  # 停牌/退市: 价格是旧的, 不参与排名
             continue
         try:
-            m = compute_metrics(s, d, spy_c, pb)
+            m = compute_metrics(s, d, spy_c, pb, known.get(s, ()), week_done)
         except Exception as e:  # noqa: BLE001
             failed.append(f"{s}: {e!r}"[:120])
             m = None
@@ -847,6 +970,25 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
         for x in sig:
             x["ok"] = bool(x.pop("trend") and rs_bt[s] >= 0.8)
 
+    # 准则要求财报后第一天的量不算: 要显示的股票都补齐财报日期, 再判一遍阶段和买点
+    def has_rule(s):
+        g = df.at[s, "stg"]
+        return bool(df.at[s, "liquid"] and g and (g["setup"] or any(x["k"] in ("s12", "vcp") for x in g["sig"])))
+
+    shown = [s for s in df.index if df.at[s, "pass"] or s in members or has_rule(s)]
+    p(f"核对 {len(shown)} 只的财报日期", 0.72)
+    earn = past_earnings(shown)
+    for s in shown:
+        if earn[s] != known.get(s, []):
+            df.at[s, "stg"] = stage_info(prices[s], earn[s], week_done)
+    for s in df.index:
+        g = df.at[s, "stg"]
+        wk2 = bool(g and g["w"] == 2)
+        for x in df.at[s, "signals"]:
+            x["wk"] = wk2  # 准则: 周线不在第二阶段, 日线再好看也不买
+        if g:
+            df.at[s, "signals"] = [{**x, "wk": wk2} for x in g.pop("sig")] + df.at[s, "signals"]
+
     # 板块 / 细分行业 (宇宙表)
     df["sector"] = [uni.get(s, {}).get("sector") for s in df.index]
     df["sub"] = [uni.get(s, {}).get("sub") for s in df.index]
@@ -854,10 +996,24 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     df["yind"] = [uni.get(s, {}).get("yind") for s in df.index]
     df["co"] = [uni.get(s, {}).get("co") or s for s in df.index]
 
+    def setup_syms(keep):
+        """全市场里符合条件的 (不要求通过 6 项筛选, 刚转强的股票往往还过不了): 周线第二阶段的排前面, 再按 RS."""
+        L = [s for s in df.index if df.at[s, "liquid"] and df.at[s, "stg"] and keep(df.at[s, "stg"], {x["k"] for x in df.at[s, "signals"]})]
+        L.sort(key=lambda s: (df.at[s, "stg"]["w"] != 2, -df.at[s, "rs"]))
+        seen, out = set(), []
+        for s in L:  # 同一家公司两类股票只留一个
+            if df.at[s, "co"] not in seen:
+                seen.add(df.at[s, "co"])
+                out.append(s)
+        return out
+
+    su_s12 = setup_syms(lambda g, k: "s12" in k)
+    su_vcp = setup_syms(lambda g, k: "vcp" in k or g["setup"])
+
     passers = df[df["pass"]].sort_values("rs", ascending=False)
     p(f"{len(passers)} 只通过趋势模板, 拉取基本面", 0.75)
     # 全部通过者 + 名单旧成员都要基本面
-    pool = list(passers.index) + [s for s in members if s in df.index and s not in passers.index]
+    pool = list(dict.fromkeys(list(passers.index) + [s for s in members if s in df.index] + su_s12 + su_vcp))
     info = fetch_info(pool, warnings)
     for s in pool:
         inf = info.get(s, {})
@@ -875,6 +1031,10 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
     passers = df[df["pass"]].copy()
     passers["sub_rs_rank"] = passers.groupby("yind")["rs"].rank(ascending=False, method="min")
     now_ms = time.time() * 1000
+
+    th_map = themes.load()
+    if not th_map:
+        warnings.append("主题分类表 data/themes.json 读不到, 主题标签只剩公司简介里提取的")
 
     sectors = etf_strength(prices, spy_c)
     sec_by_etf = {r["etf"]: r for r in sectors}
@@ -915,6 +1075,10 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             "sector": sec,
             "sector_cn": SECTOR_CN.get(sec, sec),
             "sub": r["sub"],
+            "ind_cn": themes.INDUSTRY_CN.get(r["yind"]) or r["yind"] or r["sub"],
+            "themes": themes.themes_for(th_map.get(s), inf.get("kw"), r["yind"], inf.get("ysector")),
+            "stage": r["stg"],
+            "pass": bool(r["pass"]),
             "sector_etf": sec_etf,
             "sector_rank": sec_by_etf.get(sec_etf, {}).get("rank"),
             "sector_rs": sec_by_etf.get(sec_etf, {}).get("rs"),
@@ -953,6 +1117,8 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             "signals": r["signals"],
             "ext10": _sf(r["ext10"]),
             "ext50": _sf(r["ext50"]),
+            "atr": _sf(r["atr"], 2),
+            "atr_pct": _sf(r["atr"] / r["close"]),
             "extended": bool(r["ext50"] > EXT50_MAX or r["ext10"] > EXT10_MAX),
         }
 
@@ -1031,6 +1197,22 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             group_counts[key] = len(rows)
             by_group[key] = [{**c, "rank": i, "in_top": c["sym"] in top_syms} for i, c in enumerate(rows[:TOP_N], 1)]
 
+    # ---- 按主题 (一只股票可以出现在多个主题里) + 全市场各阶段有多少只
+    rows_by = {c["sym"]: c for c in cands}
+    by_theme: dict[str, list[str]] = {}
+    for c in cands:
+        for k in c["themes"]:
+            by_theme.setdefault(k, []).append(c["sym"])
+    liq = df[df["liquid"]]
+    stage_counts = {k: {str(i): int(sum(1 for g in liq["stg"] if g and g[k] == i)) for i in range(5)} for k in ("d", "w")}
+    stage_counts["both2"] = int(sum(1 for g in liq["stg"] if g and g["d"] == 2 and g["w"] == 2))
+    setups = {}
+    for key, L in (("s12", su_s12), ("vcp", su_vcp)):
+        setups[key] = L
+        for s in L:
+            if s not in rows_by:
+                rows_by[s] = make_row(s)
+
     spy = spy_c
     spy_m50 = float(spy.rolling(50).mean().iloc[-1])
     spy_m200 = float(spy.rolling(200).mean().iloc[-1])
@@ -1055,6 +1237,8 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
             "bull": bool(float(spy.iloc[-1]) > spy_m50 and float(spy.iloc[-1]) > spy_m200),
             "hot": sorted(BULL_HOT) if (float(spy.iloc[-1]) > spy_m50 and float(spy.iloc[-1]) > spy_m200) else sorted(BEAR_HOT),
             "breakouts": sorted(BREAKOUTS),
+            # 准则里的红黄绿灯没给定义, 这里的口径: 站上 50 和 200 日线 = 绿, 只站上一条 = 黄, 都没站上 = 红
+            "light": ["red", "yellow", "green"][int(float(spy.iloc[-1]) > spy_m50) + int(float(spy.iloc[-1]) > spy_m200)],
             "pullback": {
                 "peak": _d(pb["peak_date"]), "trough": _d(pb["trough_date"]),
                 "recover": _d(pb["recover_date"]), "dd": _sf(pb["dd"]), "minor": pb["minor"],
@@ -1065,6 +1249,10 @@ def run_scan(progress=None, refresh_prices: bool = True) -> dict:
         "candidates_more": [c for c in cands if c["sym"] not in members][:30],
         "by_group": by_group,
         "group_counts": group_counts,
+        "rows": rows_by,
+        "by_theme": {k: v for k, v in sorted(by_theme.items(), key=lambda x: -len(x[1]))},
+        "setups": setups,
+        "stage_counts": stage_counts,
         "retained": sorted(retained, key=lambda x: -(x["rs"] or 0)),
         "removed": state["removed"],
         "added_today": added_now,

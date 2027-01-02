@@ -8,3 +8,4 @@ data/latest_scan.json
 data/moomoo_sync.json
 data/local/
 *.tmp
+data/bt_stages_events.pkl
